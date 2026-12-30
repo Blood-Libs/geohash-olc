@@ -1,0 +1,567 @@
+/// Google Open Location Code (Plus Codes) specification implementation:
+/// base-20 pair encoding (2..=10 digits) + 4x5 grid refinement (11..=15 digits),
+/// exact integer arithmetic encoding/decoding, validation, shortening, and nearest-code recovery.
+namespace geohash_olc
+
+/// Separator character `'+'` placed at index 8 in full codes.
+pub const OLC_SEPARATOR: u8 = 43u8
+
+/// Number of characters before `'+'` in a full Open Location Code.
+pub const OLC_SEPARATOR_POSITION: u64 = 8u64
+
+/// Padding character `'0'` used for full codes shorter than 8 significant digits.
+pub const OLC_PADDING: u8 = 48u8
+
+/// Minimum number of significant digits in an Open Location Code.
+pub const OLC_MIN_CODE_LEN: u64 = 2u64
+
+/// Maximum number of significant digits decoded/encoded in an Open Location Code.
+pub const OLC_MAX_CODE_LEN: u64 = 15u64
+
+/// Number of digits in the base-20 pair-encoded section.
+pub const OLC_PAIR_CODE_LEN: u64 = 10u64
+
+/// Default Plus Code length (~13.5m x 13.5m at the equator).
+pub const OLC_DEFAULT_CODE_LEN: u64 = 10u64
+
+/// Minimum number of significant digits required to shorten a code.
+pub const OLC_MIN_TRIMMABLE_LEN: u64 = 6u64
+
+priv const OLC_LUT_INVALID: u8 = 255u8
+priv const OLC_GRID_ROWS: i64 = 5i64
+priv const OLC_GRID_COLS: i64 = 4i64
+priv const OLC_GRID_LAT_FULL: i64 = 3_125i64
+priv const OLC_GRID_LNG_FULL: i64 = 1_024i64
+priv const OLC_FINAL_LAT_PRECISION: i64 = 25_000_000i64
+priv const OLC_FINAL_LNG_PRECISION: i64 = 8_192_000i64
+priv const OLC_LAT_HALF_INT: i64 = 2_250_000_000i64
+priv const OLC_LAT_FULL_INT: i64 = 4_500_000_000i64
+priv const OLC_LNG_HALF_INT: i64 = 1_474_560_000i64
+priv const OLC_LNG_FULL_INT: i64 = 2_949_120_000i64
+
+/// Base-20 Open Location Code alphabet (`23456789CFGHJMPQRVWX`).
+priv const OLC_ALPHABET: [u8; 20] = [
+    50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8,
+    67u8, 70u8, 71u8, 72u8, 74u8, 77u8, 80u8, 81u8,
+    82u8, 86u8, 87u8, 88u8,
+]
+
+/// O(1) 256-byte case-insensitive reverse LUT for the OLC base-20 alphabet (`0..=19`, else `255`).
+priv const OLC_DECODE: [u8; 256] = [
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    // '0','1','2'..'9' (48..57)
+    255u8, 255u8, 0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,   255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    // '@','A'..'O' (64..79): C=8, F=9, G=10, H=11, J=12, M=13
+    255u8, 255u8, 255u8, 8u8,   255u8, 255u8, 9u8,   10u8,  11u8,  255u8, 12u8,  255u8, 255u8, 13u8,  255u8, 255u8,
+    // 'P'..'Z' (80..90): P=14, Q=15, R=16, V=17, W=18, X=19
+    14u8,  15u8,  16u8,  255u8, 255u8, 255u8, 17u8,  18u8,  19u8,  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    // '`','a'..'o' (96..111): c=8, f=9, g=10, h=11, j=12, m=13
+    255u8, 255u8, 255u8, 8u8,   255u8, 255u8, 9u8,   10u8,  11u8,  255u8, 12u8,  255u8, 255u8, 13u8,  255u8, 255u8,
+    // 'p'..'z' (112..122): p=14, q=15, r=16, v=17, w=18, x=19
+    14u8,  15u8,  16u8,  255u8, 255u8, 255u8, 17u8,  18u8,  19u8,  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+]
+
+/// Degree resolutions for the 5 base-20 pair positions (`20°, 1°, 0.05°, 0.0025°, 0.000125°`).
+priv const OLC_PAIR_RESOLUTIONS: [f64; 5] = [20.0, 1.0, 0.05, 0.0025, 0.000125]
+
+/// Geographic area represented by a decoded Open Location Code.
+@derive(Copy, Eq, Show)
+pub struct CodeArea {
+    /// Southern latitude boundary in degrees.
+    pub south: f64,
+    /// Western longitude boundary in degrees.
+    pub west: f64,
+    /// Northern latitude boundary in degrees.
+    pub north: f64,
+    /// Eastern longitude boundary in degrees.
+    pub east: f64,
+    /// Center latitude in degrees (clamped to `<= 90.0`).
+    pub center_lat: f64,
+    /// Center longitude in degrees (clamped to `<= 180.0`).
+    pub center_lon: f64,
+    /// Number of significant digits decoded (`2..=15`, excluding `'+'` and `'0'` padding).
+    pub code_len: u64,
+}
+
+/// Return the center of `area` as a `Coord` `(lon, lat)`.
+@inline
+pub fn CodeArea.center(area: CodeArea) -> Coord {
+    Coord { x: area.center_lon, y: area.center_lat }
+}
+
+/// Return the bounding box of `area` as a `Rect`.
+@inline
+pub fn CodeArea.bbox(area: CodeArea) -> Rect {
+    Rect {
+        min: Coord { x: area.west, y: area.south },
+        max: Coord { x: area.east, y: area.north },
+    }
+}
+
+// --- Validation (Zero Heap Allocations) ---
+
+/// Return the index of `'+'` if `bytes` is a syntactically valid Open Location Code, else `-1`.
+@inline
+priv fn olc_validate_and_sep(bytes: [u8]) -> i64 {
+    let n: u64 = bytes.len
+    if n < 2u64 {
+        return -1i64
+    }
+    let sep_pos: i64 = -1i64
+    let pad_start: i64 = -1i64
+    for i in 0u64..n {
+        let ch: u8 = bytes[i]
+        if ch == OLC_SEPARATOR {
+            if sep_pos != -1i64 {
+                return -1i64
+            }
+            if i > OLC_SEPARATOR_POSITION || (i & 1u64) == 1u64 {
+                return -1i64
+            }
+            sep_pos = i.to_i64()
+        } else if ch == OLC_PADDING {
+            if sep_pos != -1i64 || i == 0u64 {
+                return -1i64
+            }
+            if pad_start == -1i64 {
+                pad_start = i.to_i64()
+            }
+        } else {
+            if pad_start != -1i64 {
+                return -1i64
+            }
+            if OLC_DECODE[ch.to_u64()] == OLC_LUT_INVALID {
+                return -1i64
+            }
+        }
+    }
+    if sep_pos == -1i64 {
+        return -1i64
+    }
+    let spos: u64 = sep_pos.to_u64()
+    let after_sep: u64 = n - spos - 1u64
+    if after_sep == 1u64 {
+        return -1i64
+    }
+    if spos == 0u64 && after_sep == 0u64 {
+        return -1i64
+    }
+    if pad_start != -1i64 {
+        if spos < OLC_SEPARATOR_POSITION {
+            return -1i64
+        }
+        if (pad_start.to_u64() & 1u64) == 1u64 {
+            return -1i64
+        }
+        if after_sep != 0u64 {
+            return -1i64
+        }
+    }
+    sep_pos
+}
+
+/// Return `true` if `bytes` is a valid Open Location Code (full, padded, or short; zero allocations).
+@inline
+pub fn olc_is_valid_bytes(bytes: [u8]) -> bool {
+    olc_validate_and_sep(bytes) >= 0i64
+}
+
+/// Return `true` if `code` is a valid Open Location Code (full, padded, or short; zero allocations).
+@inline
+pub fn olc_is_valid(code: str) -> bool {
+    let bytes: [u8] = code
+    olc_validate_and_sep(bytes) >= 0i64
+}
+
+/// Return `true` if `bytes` is a valid short Open Location Code (separator before index 8; zero allocations).
+@inline
+pub fn olc_is_short_bytes(bytes: [u8]) -> bool {
+    let sep: i64 = olc_validate_and_sep(bytes)
+    sep >= 0i64 && sep.to_u64() < OLC_SEPARATOR_POSITION
+}
+
+/// Return `true` if `code` is a valid short Open Location Code (zero allocations).
+@inline
+pub fn olc_is_short(code: str) -> bool {
+    let bytes: [u8] = code
+    olc_is_short_bytes(bytes)
+}
+
+/// Return `true` if `bytes` is a valid full Open Location Code (separator at index 8 and valid initial lat/lon range; zero allocations).
+@inline
+pub fn olc_is_full_bytes(bytes: [u8]) -> bool {
+    let sep: i64 = olc_validate_and_sep(bytes)
+    if sep != OLC_SEPARATOR_POSITION.to_i64() {
+        return false
+    }
+    // First digit * 20 must be < 180 (index < 9); second digit * 20 must be < 360 (index < 18).
+    let first_lat: u8 = OLC_DECODE[bytes[0].to_u64()]
+    if first_lat >= 9u8 {
+        return false
+    }
+    let first_lon: u8 = OLC_DECODE[bytes[1].to_u64()]
+    first_lon < 18u8
+}
+
+/// Return `true` if `code` is a valid full Open Location Code (zero allocations).
+@inline
+pub fn olc_is_full(code: str) -> bool {
+    let bytes: [u8] = code
+    olc_is_full_bytes(bytes)
+}
+
+// --- Coordinate Clipping & Integer Conversion ---
+
+/// Clip latitude into `[-90.0, 90.0]`.
+@inline
+priv fn olc_clip_lat(lat: f64) -> f64 {
+    if lat < -90.0 { -90.0 } else if lat > 90.0 { 90.0 } else { lat }
+}
+
+/// Normalize longitude into `[-180.0, 180.0)`.
+@inline
+priv fn olc_normalize_lon(lon: f64) -> f64 {
+    let r: f64 = (lon + 180.0).rem_euclid(360.0) - 180.0
+    if r >= 180.0 { -180.0 } else { r }
+}
+
+/// Convert `(lat, lon)` in decimal degrees to Google OLC's exact positive integer grid coordinates:
+/// `lat_int in [0, 4_500_000_000)`, `lon_int in [0, 2_949_120_000)`.
+/// Latitude is clipped to `[-90, 90]` (with `+90` mapped to `4_499_999_999`), and longitude is normalized modulo `360°`.
+@inline
+pub fn olc_location_to_integers(lat: f64, lon: f64) -> (i64, i64) fails { Error } {
+    if !lat.is_finite() || !lon.is_finite() {
+        fail Error.InvalidCoordinate { lon, lat }
+    }
+    let lat_val: i64 = if lat <= -90.0 {
+        0i64
+    } else if lat >= 90.0 {
+        OLC_LAT_FULL_INT - 1i64
+    } else {
+        let raw: i64 = (lat * 25_000_000.0).floor().to_i64() + OLC_LAT_HALF_INT
+        if raw < 0i64 {
+            0i64
+        } else if raw >= OLC_LAT_FULL_INT {
+            OLC_LAT_FULL_INT - 1i64
+        } else {
+            raw
+        }
+    }
+
+    // Keep direct multiplication for typical longitudes (preserving exact IEEE-754 parity with Google's test vectors),
+    // and pre-wrap extreme longitudes so `to_i64()` never saturates or overflows.
+    let safe_lon: f64 = if lon.abs() > 1.0e8 { olc_normalize_lon(lon) } else { lon }
+    let lng_raw: i64 = (safe_lon * 8_192_000.0).floor().to_i64() + OLC_LNG_HALF_INT
+    let rem: i64 = lng_raw % OLC_LNG_FULL_INT
+    let lng_val: i64 = if rem < 0i64 { rem + OLC_LNG_FULL_INT } else { rem }
+    (lat_val, lng_val)
+}
+
+/// Validate and normalize an OLC `code_len`: accepts `2, 4, 6, 8, 10, 11..=15` and clamps lengths `> 15` to `15`.
+@inline
+priv fn olc_validate_code_len(code_len: u64) -> u64 fails { Error } {
+    let clamped: u64 = if code_len > OLC_MAX_CODE_LEN { OLC_MAX_CODE_LEN } else { code_len }
+    if clamped < OLC_MIN_CODE_LEN || (clamped < OLC_PAIR_CODE_LEN && (clamped & 1u64) == 1u64) {
+        fail Error.InvalidLength { len: code_len, min: OLC_MIN_CODE_LEN, max: OLC_MAX_CODE_LEN }
+    }
+    clamped
+}
+
+/// Encode integer coordinates `(lat_int, lon_int)` into `out`, returning the encoded byte length (`9` or `code_len + 1`).
+/// Executes with zero heap allocations.
+pub fn olc_encode_integers_into_buf(lat_int: i64, lon_int: i64, code_len: u64, mut out: [u8]) -> u64 fails { Error } {
+    let eff_len: u64 = olc_validate_code_len(code_len)?
+    let out_len: u64 = if eff_len < OLC_SEPARATOR_POSITION { OLC_SEPARATOR_POSITION + 1u64 } else { eff_len + 1u64 }
+    if out.len < out_len {
+        fail Error.InvalidLength { len: out.len, min: out_len, max: 16u64 }
+    }
+    let work: [u8; 16] = [0u8; 16]
+    work[OLC_SEPARATOR_POSITION] = OLC_SEPARATOR
+
+    let lat_v: i64 = if lat_int < 0i64 {
+        0i64
+    } else if lat_int >= OLC_LAT_FULL_INT {
+        OLC_LAT_FULL_INT - 1i64
+    } else {
+        lat_int
+    }
+    let lon_rem: i64 = lon_int % OLC_LNG_FULL_INT
+    let lon_v: i64 = if lon_rem < 0i64 { lon_rem + OLC_LNG_FULL_INT } else { lon_rem }
+
+    // Grid refinement digits (positions 11..15 -> indices 11..=15 in `work`).
+    if eff_len > OLC_PAIR_CODE_LEN {
+        let g: u64 = 5u64
+        while g >= 1u64 {
+            let lat_d: i64 = lat_v % OLC_GRID_ROWS
+            let lon_d: i64 = lon_v % OLC_GRID_COLS
+            let ndx: u64 = (lat_d * OLC_GRID_COLS + lon_d).to_u64()
+            work[OLC_SEPARATOR_POSITION + 2u64 + g] = OLC_ALPHABET[ndx]
+            lat_v /= OLC_GRID_ROWS
+            lon_v /= OLC_GRID_COLS
+            g -= 1u64
+        }
+    } else {
+        lat_v /= OLC_GRID_LAT_FULL
+        lon_v /= OLC_GRID_LNG_FULL
+    }
+
+    // Pair after separator (indices 9 and 10).
+    work[OLC_SEPARATOR_POSITION + 1u64] = OLC_ALPHABET[(lat_v % 20i64).to_u64()]
+    work[OLC_SEPARATOR_POSITION + 2u64] = OLC_ALPHABET[(lon_v % 20i64).to_u64()]
+    lat_v /= 20i64
+    lon_v /= 20i64
+
+    // Four pairs before separator (indices 6..7, 4..5, 2..3, 0..1).
+    let pair_pos: u64 = 6u64
+    loop (p: u64 = pair_pos, lv: i64 = lat_v, gv: i64 = lon_v) {
+        work[p] = OLC_ALPHABET[(lv % 20i64).to_u64()]
+        work[p + 1u64] = OLC_ALPHABET[(gv % 20i64).to_u64()]
+        if p == 0u64 {
+            break
+        }
+        continue(p - 2u64, lv / 20i64, gv / 20i64)
+    }
+
+    if eff_len < OLC_SEPARATOR_POSITION {
+        for i in 0u64..eff_len {
+            out[i] = work[i]
+        }
+        for i in eff_len..OLC_SEPARATOR_POSITION {
+            out[i] = OLC_PADDING
+        }
+        out[OLC_SEPARATOR_POSITION] = OLC_SEPARATOR
+        return OLC_SEPARATOR_POSITION + 1u64
+    }
+
+    for i in 0u64..out_len {
+        out[i] = work[i]
+    }
+    out_len
+}
+
+/// Encode integer coordinates `(lat_int, lon_int)` into an Open Location Code string.
+@inline
+pub fn olc_encode_integers(lat_int: i64, lon_int: i64, code_len: u64) -> str fails { Error } {
+    let buf: [u8; 16] = [0u8; 16]
+    let n: u64 = olc_encode_integers_into_buf(lat_int, lon_int, code_len, mut buf)?
+    ascii_buf_to_str(buf, n)
+}
+
+/// Encode `(lat, lon)` directly into `out` as an Open Location Code (zero heap allocations).
+/// Returns the number of bytes written (`9` for padded codes, `code_len + 1` for length `8..=15`).
+@inline
+pub fn olc_encode_into_buf(lat: f64, lon: f64, code_len: u64, mut out: [u8]) -> u64 fails { Error } {
+    let (lat_int, lon_int) = olc_location_to_integers(lat, lon)?
+    olc_encode_integers_into_buf(lat_int, lon_int, code_len, mut out)?
+}
+
+/// Encode `(lat, lon)` in decimal degrees into an Open Location Code of length `code_len`
+/// (`2, 4, 6, 8, 10, 11..=15`; lengths `> 15` clamp to `15`).
+@inline
+pub fn olc_encode(lat: f64, lon: f64, code_len: u64) -> str fails { Error } {
+    let buf: [u8; 16] = [0u8; 16]
+    let n: u64 = olc_encode_into_buf(lat, lon, code_len, mut buf)?
+    ascii_buf_to_str(buf, n)
+}
+
+// --- Decoding (Zero Heap Allocations) ---
+
+/// Decode a valid full Open Location Code byte slice into its `CodeArea` (zero heap allocations).
+/// Extra digits past the first 15 significant digits are ignored per the Google OLC specification.
+pub fn olc_decode_bytes(bytes: [u8]) -> CodeArea fails { Error } {
+    if !olc_is_full_bytes(bytes) {
+        fail Error.InvalidOlcCode
+    }
+    let digits: [u8; 15] = [0u8; 15]
+    let code_len: u64 = 0u64
+    for i in 0u64..bytes.len {
+        let ch: u8 = bytes[i]
+        if ch == OLC_SEPARATOR || ch == OLC_PADDING {
+            continue
+        }
+        if code_len < OLC_MAX_CODE_LEN {
+            digits[code_len] = OLC_DECODE[ch.to_u64()]
+            code_len += 1u64
+        }
+    }
+
+    let lat_i: i64 = 0i64
+    let lng_i: i64 = 0i64
+    let height_i: i64 = 1i64
+    let i: u64 = 0u64
+    while i < OLC_PAIR_CODE_LEN {
+        lat_i *= 20i64
+        lng_i *= 20i64
+        height_i *= 20i64
+        if i < code_len {
+            lat_i += digits[i].to_i64()
+            lng_i += digits[i + 1u64].to_i64()
+            height_i = 1i64
+        }
+        i += 2u64
+    }
+    let width_i: i64 = height_i
+
+    for j in OLC_PAIR_CODE_LEN..OLC_MAX_CODE_LEN {
+        lat_i *= OLC_GRID_ROWS
+        height_i *= OLC_GRID_ROWS
+        lng_i *= OLC_GRID_COLS
+        width_i *= OLC_GRID_COLS
+        if j < code_len {
+            let dval: i64 = digits[j].to_i64()
+            lat_i += dval / OLC_GRID_COLS
+            lng_i += dval % OLC_GRID_COLS
+            height_i = 1i64
+            width_i = 1i64
+        }
+    }
+
+    let south: f64 = (lat_i - OLC_LAT_HALF_INT).to_f64() / OLC_FINAL_LAT_PRECISION.to_f64()
+    let west: f64 = (lng_i - OLC_LNG_HALF_INT).to_f64() / OLC_FINAL_LNG_PRECISION.to_f64()
+    let north: f64 = (lat_i + height_i - OLC_LAT_HALF_INT).to_f64() / OLC_FINAL_LAT_PRECISION.to_f64()
+    let east: f64 = (lng_i + width_i - OLC_LNG_HALF_INT).to_f64() / OLC_FINAL_LNG_PRECISION.to_f64()
+    let center_lat: f64 = (south + (north - south) * 0.5).min(90.0)
+    let center_lon: f64 = (west + (east - west) * 0.5).min(180.0)
+
+    CodeArea {
+        south,
+        west,
+        north,
+        east,
+        center_lat,
+        center_lon,
+        code_len,
+    }
+}
+
+/// Decode a valid full Open Location Code string into its `CodeArea` (zero heap allocations).
+@inline
+pub fn olc_decode(code: str) -> CodeArea fails { Error } {
+    let bytes: [u8] = code
+    olc_decode_bytes(bytes)?
+}
+
+// --- Shortening & Nearest Recovery ---
+
+/// Uppercase an ASCII slice starting at `offset` into an owned `str`.
+priv fn upper_ascii_slice(bytes: [u8], offset: u64) -> str requires offset <= bytes.len {
+    let len: u64 = bytes.len - offset
+    let out: str = if len <= 23u64 { "" } else { std.text.with_capacity(len) }
+    for i in offset..bytes.len {
+        let ch: u8 = ascii_upper(bytes[i])
+        if ch < 128u8 {
+            out.push_byte(ch)
+        }
+    }
+    out
+}
+
+/// Shorten a full unpadded Open Location Code relative to `(ref_lat, ref_lon)` by removing 8, 6, or 4
+/// leading characters when within `0.3 * resolution` of the code center.
+pub fn olc_shorten(code: str, ref_lat: f64, ref_lon: f64) -> str fails { Error } {
+    if !ref_lat.is_finite() || !ref_lon.is_finite() {
+        fail Error.InvalidCoordinate { lon: ref_lon, lat: ref_lat }
+    }
+    let bytes: [u8] = code
+    if !olc_is_full_bytes(bytes) {
+        fail Error.InvalidOlcCode
+    }
+    for i in 0u64..bytes.len {
+        if bytes[i] == OLC_PADDING {
+            fail Error.CannotShortenPaddedCode
+        }
+    }
+    let area: CodeArea = olc_decode_bytes(bytes)?
+    if area.code_len < OLC_MIN_TRIMMABLE_LEN {
+        fail Error.CodeTooShortToShorten { len: area.code_len }
+    }
+    let rlat: f64 = olc_clip_lat(ref_lat)
+    let rlon: f64 = olc_normalize_lon(ref_lon)
+    let range: f64 = (area.center_lat - rlat).abs().max((area.center_lon - rlon).abs())
+
+    // Check trimming 8, 6, then 4 leading characters (`i = 3, 2, 1`), never leaving a bare `"+"`.
+    let idx: u64 = 3u64
+    while idx >= 1u64 {
+        let trim: u64 = (idx + 1u64) * 2u64
+        if trim + 1u64 < bytes.len && range < OLC_PAIR_RESOLUTIONS[idx] * 0.3 {
+            return upper_ascii_slice(bytes, trim)
+        }
+        idx -= 1u64
+    }
+    upper_ascii_slice(bytes, 0u64)
+}
+
+/// Recover the nearest full Open Location Code to `(ref_lat, ref_lon)` from `short_code`.
+/// If `short_code` is already a valid full code, returns its uppercased form.
+/// Handles ±180° antimeridian wraparound and ±90° polar bounds per Google's specification.
+pub fn olc_recover_nearest(short_code: str, ref_lat: f64, ref_lon: f64) -> str fails { Error } {
+    if !ref_lat.is_finite() || !ref_lon.is_finite() {
+        fail Error.InvalidCoordinate { lon: ref_lon, lat: ref_lat }
+    }
+    let bytes: [u8] = short_code
+    let sep_i: i64 = olc_validate_and_sep(bytes)
+    if sep_i < 0i64 {
+        fail Error.InvalidOlcShortCode
+    }
+    let spos: u64 = sep_i.to_u64()
+    if spos == OLC_SEPARATOR_POSITION {
+        if olc_is_full_bytes(bytes) {
+            return upper_ascii_slice(bytes, 0u64)
+        }
+        fail Error.InvalidOlcShortCode
+    }
+
+    let rlat: f64 = olc_clip_lat(ref_lat)
+    let rlon: f64 = olc_normalize_lon(ref_lon)
+    let pad_len: u64 = OLC_SEPARATOR_POSITION - spos
+    let resolution: f64 = match pad_len {
+        2u64 => 20.0,
+        4u64 => 1.0,
+        6u64 => 0.05,
+        8u64 => 0.0025,
+        _ => fail Error.InvalidOlcShortCode,
+    }
+    let half_res: f64 = resolution * 0.5
+
+    // Prefix the short code with the first `pad_len` characters of the reference location's 10-digit code.
+    let ref_buf: [u8; 16] = [0u8; 16]
+    let _ = olc_encode_into_buf(rlat, rlon, OLC_DEFAULT_CODE_LEN, mut ref_buf)?
+
+    // Combine prefix + up to 16 significant chars into a stack buffer (no allocation).
+    let comb: [u8; 24] = [0u8; 24]
+    for i in 0u64..pad_len {
+        comb[i] = ref_buf[i]
+    }
+    let comb_len: u64 = pad_len
+    for i in 0u64..bytes.len {
+        if comb_len < 16u64 {
+            comb[comb_len] = ascii_upper(bytes[i])
+            comb_len += 1u64
+        }
+    }
+    let area: CodeArea = olc_decode_bytes(comb[0u64..comb_len])?
+
+    let lat: f64 = area.center_lat
+    let lon: f64 = area.center_lon
+    if rlat + half_res < lat && lat - resolution >= -90.0 {
+        lat -= resolution
+    } else if rlat - half_res > lat && lat + resolution <= 90.0 {
+        lat += resolution
+    }
+    if rlon + half_res < lon {
+        lon -= resolution
+    } else if rlon - half_res > lon {
+        lon += resolution
+    }
+    olc_encode(lat, lon, area.code_len)?
+}

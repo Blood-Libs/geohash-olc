@@ -1,0 +1,9 @@
+/// Pure Blood geospatial spatial indexing library: Geohash (Gustavo Niemeyer Base32 + u64 Morton),
+/// Google Open Location Code (Plus Codes), and Bing Maps Quadkey / Web Mercator Slippy Map Tiles.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "geohash_olc"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,139 @@
+/// Property and fuzz tests powered by `std.Tape`:
+/// verifies trap-free parsing on arbitrary bytes, Morton bijection, Geohash containment &
+/// neighbor symmetry, OLC encode/decode/shorten/recover roundtrips, and Slippy Tile / Quadkey laws.
+namespace geohash_olc
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_u32(mut t: std.Tape) -> u32 {
+    let hi: u64 = t.pick(65_536u64)
+    let lo: u64 = t.pick(65_536u64)
+    ((hi << 16u64) | lo).to_u32()
+}
+
+priv fn draw_lat_lon(mut t: std.Tape) -> (f64, f64) {
+    // Draw fine-grained coordinates strictly within (-89.99, 89.99) x (-179.99, 179.99)
+    let lat_u: u64 = t.pick(17_998_001u64)
+    let lon_u: u64 = t.pick(35_998_001u64)
+    let lat: f64 = lat_u.to_f64() / 100_000.0 - 89.99
+    let lon: f64 = lon_u.to_f64() / 100_000.0 - 179.99
+    (lat, lon)
+}
+
+test "property: arbitrary bytes never trap on Geohash, OLC, or Quadkey parsers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 36u64)
+        let slice: [u8] = raw.view_of()
+        let r_gh: Result<(u64, u64), Error> = try hash_bytes_to_u64(slice)
+        let r_qk: Result<TileCoord, Error> = try quadkey_bytes_to_tile(slice)
+        let r_olc: Result<CodeArea, Error> = try olc_decode_bytes(slice)
+        let v_olc: bool = olc_is_valid_bytes(slice)
+        let s_olc: bool = olc_is_short_bytes(slice)
+        let f_olc: bool = olc_is_full_bytes(slice)
+        assert r_gh.is_ok() || r_gh.is_err()
+        assert r_qk.is_ok() || r_qk.is_err()
+        assert r_olc.is_ok() == f_olc
+        assert !(s_olc && f_olc)
+        assert !((s_olc || f_olc) && !v_olc)
+    }
+}
+
+test "property: Morton interleave/deinterleave is an exact bijection over u32 x u32" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let a: u32 = draw_u32(mut t)
+        let b: u32 = draw_u32(mut t)
+        let m: u64 = morton_interleave(a, b)
+        let (da, db) = morton_deinterleave(m)
+        assert da == a && db == b
+    }
+}
+
+test "property: Geohash encode/decode containment, u64 parity, and E/W neighbor invertibility" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let (lat, lon) = draw_lat_lon(mut t)
+        let c: Coord = Coord { x: lon, y: lat }
+        let p: u64 = t.pick(12u64) + 1u64
+        let h: str = encode(c, p)?
+        let hu: u64 = encode_u64(c, p)?
+        assert h.len() == p
+        let (parsed_u, parsed_p) = hash_str_to_u64(h)?
+        assert parsed_u == hu && parsed_p == p
+
+        let (center, lat_err, lon_err) = decode(h)?
+        let eps: f64 = 1.0e-7
+        assert (center.y - lat).abs() <= lat_err + eps
+        assert (center.x - lon).abs() <= lon_err + eps
+
+        // Horizontal wraparound is always strictly invertible for every precision
+        let e_nb: str = neighbor(h, .E)?
+        assert neighbor(e_nb, .W)? == h
+        let w_nb: str = neighbor(h, .W)?
+        assert neighbor(w_nb, .E)? == h
+    }
+}
+
+test "property: OLC encode/decode containment and shorten/recover_nearest exact roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let valid_lens: [u64; 10] = [2u64, 4u64, 6u64, 8u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64]
+    for _ in 0u64..16u64 {
+        let (lat, lon) = draw_lat_lon(mut t)
+        let code_len: u64 = valid_lens[t.pick(10u64)]
+        let code: str = olc_encode(lat, lon, code_len)?
+        assert olc_is_valid(code) && olc_is_full(code) && !olc_is_short(code)
+        let area: CodeArea = olc_decode(code)?
+        assert area.code_len == code_len
+        let eps: f64 = 1.0e-9
+        assert lat >= area.south - eps && lat <= area.north + eps
+        assert lon >= area.west - eps && lon <= area.east + eps
+
+        // Unpadded codes of length >= 8 must roundtrip through shorten + recover_nearest
+        if code_len >= 8u64 {
+            let short_c: str = olc_shorten(code, area.center_lat, area.center_lon)?
+            assert olc_is_valid(short_c)
+            let recovered: str = olc_recover_nearest(short_c, area.center_lat, area.center_lon)?
+            assert recovered == code
+        }
+    }
+}
+
+test "property: Slippy Tile <-> Quadkey <-> Morton <-> bbox center and parent/children laws" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let z: u8 = t.pick(29u64).to_u8()
+        let dim: u64 = 1u64 << z.to_u64()
+        let x: u32 = t.pick(dim).to_u32()
+        let y: u32 = t.pick(dim).to_u32()
+        let tile: TileCoord = TileCoord.new(z, x, y)?
+
+        // Quadkey & Morton roundtrips
+        let qk: str = tile_to_quadkey(tile)?
+        assert qk.len() == z.to_u64()
+        assert quadkey_to_tile(qk)? == tile
+        assert morton_to_tile(tile_to_morton(tile)?, z)? == tile
+
+        // Parent / children exact inverse (z in 0..=28 guarantees children exist)
+        let kids: [TileCoord; 4] = tile_children(tile)?
+        for k in kids {
+            assert tile_parent(k)? == .Some(tile)
+            let k_qk: str = tile_to_quadkey(k)?
+            assert k_qk.starts_with(qk)
+        }
+
+        // BBox center maps back to the same tile (for z <= 22 where double precision cleanly separates centers)
+        if z <= 22u8 {
+            let bb: Rect = tile_to_bbox(tile)?
+            let c: Coord = bb.center()
+            assert lat_lon_to_tile(c.y, c.x, z)? == tile
+        }
+    }
+}

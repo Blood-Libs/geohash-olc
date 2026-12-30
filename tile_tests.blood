@@ -1,0 +1,181 @@
+/// Comprehensive Bing Maps Quadkey and Web Mercator Slippy Map Tile (`XYZ`) test suite:
+/// official Bing Maps Quadkey vectors, world-city Slippy Tile coordinates, zoom 0..=29 bounds,
+/// parent/children/neighbors hierarchy, bbox coverage, error checks, and `@budget(max_heap_allocs: 0)` proofs.
+namespace geohash_olc
+
+priv fn tile_near(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+test "tile: Bing Maps Quadkey official vectors and Morton bit-interleaving" {
+    // Root zoom 0
+    let root: TileCoord = TileCoord.new(0u8, 0u32, 0u32)?
+    assert root.grid_size()? == 1u32
+    assert tile_to_quadkey(root)? == ""
+    assert quadkey_to_tile("")? == root
+    assert tile_to_morton(root)? == 0u64
+    assert morton_to_tile(0u64, 0u8)? == root
+
+    // Zoom 1 quadrants: 0=NW, 1=NE, 2=SW, 3=SE
+    assert tile_to_quadkey(TileCoord { z: 1u8, x: 0u32, y: 0u32 })? == "0"
+    assert tile_to_quadkey(TileCoord { z: 1u8, x: 1u32, y: 0u32 })? == "1"
+    assert tile_to_quadkey(TileCoord { z: 1u8, x: 0u32, y: 1u32 })? == "2"
+    assert tile_to_quadkey(TileCoord { z: 1u8, x: 1u32, y: 1u32 })? == "3"
+
+    // Microsoft Bing Maps canonical example: tile (3, 5) at level 3 -> "213"
+    let bing3: TileCoord = TileCoord.new(3u8, 3u32, 5u32)?
+    assert tile_to_quadkey(bing3)? == "213"
+    assert quadkey_to_tile("213")? == bing3
+
+    // Higher zoom Quadkey roundtrips (including z=23 inline boundary and z=29 maximum zoom)
+    let t15: TileCoord = TileCoord.new(15u8, 16_372u32, 10_896u32)?
+    let qk15: str = tile_to_quadkey(t15)?
+    assert qk15.len() == 15u64
+    assert quadkey_to_tile(qk15)? == t15
+
+    let max_coord: u32 = (1u32 << 29u32) - 1u32
+    let t29_max: TileCoord = TileCoord.new(29u8, max_coord, max_coord)?
+    let qk29_max: str = tile_to_quadkey(t29_max)?
+    assert qk29_max == "33333333333333333333333333333"
+    assert quadkey_to_tile(qk29_max)? == t29_max
+
+    let t29_mix: TileCoord = TileCoord.new(29u8, 0x1555_5555u32, 0x0aaa_aaaau32)?
+    let qk29_mix: str = tile_to_quadkey(t29_mix)?
+    assert qk29_mix.len() == 29u64
+    assert quadkey_to_tile(qk29_mix)? == t29_mix
+    assert morton_to_tile(tile_to_morton(t29_mix)?, 29u8)? == t29_mix
+}
+
+test "tile: Web Mercator Slippy Map lat_lon_to_tile and tile_to_bbox" {
+    // World root tile (0, 0, 0)
+    let b0: Rect = tile_to_bbox(TileCoord { z: 0u8, x: 0u32, y: 0u32 })?
+    assert tile_near(b0.min.x, -180.0, 1.0e-12)
+    assert tile_near(b0.max.x, 180.0, 1.0e-12)
+    assert tile_near(b0.max.y, WEB_MERCATOR_MAX_LAT, 1.0e-12)
+    assert tile_near(b0.min.y, -WEB_MERCATOR_MAX_LAT, 1.0e-12)
+
+    // Famous world cities at z=10 (verified against OSM Slippy Map specification)
+    // London (51.5074, -0.1278) -> z=10, x=511, y=340
+    let london: TileCoord = lat_lon_to_tile(51.5074, -0.1278, 10u8)?
+    assert london == TileCoord { z: 10u8, x: 511u32, y: 340u32 }
+    assert tile_to_bbox(london)?.contains(Coord.from_lat_lon(51.5074, -0.1278))
+
+    // New York (40.7128, -74.0060) -> z=10, x=301, y=385
+    let nyc: TileCoord = lat_lon_to_tile(40.7128, -74.0060, 10u8)?
+    assert nyc == TileCoord { z: 10u8, x: 301u32, y: 385u32 }
+    assert tile_to_bbox(nyc)?.contains(Coord.from_lat_lon(40.7128, -74.0060))
+
+    // Tokyo (35.6762, 139.6503) -> z=10, x=909, y=403
+    let tokyo: TileCoord = lat_lon_to_tile(35.6762, 139.6503, 10u8)?
+    assert tokyo == TileCoord { z: 10u8, x: 909u32, y: 403u32 }
+    assert tile_to_bbox(tokyo)?.contains(Coord.from_lat_lon(35.6762, 139.6503))
+
+    // Equator & Prime Meridian (0, 0) at z=1 -> SE tile (1, 1, 1)
+    assert lat_lon_to_tile(0.0, 0.0, 1u8)? == TileCoord { z: 1u8, x: 1u32, y: 1u32 }
+
+    // Polar clamping and antimeridian bounds
+    assert lat_lon_to_tile(90.0, -180.0, 4u8)? == TileCoord { z: 4u8, x: 0u32, y: 0u32 }
+    assert lat_lon_to_tile(-90.0, 180.0, 4u8)? == TileCoord { z: 4u8, x: 15u32, y: 15u32 }
+    assert lat_lon_to_tile(89.9, 180.0, 0u8)? == TileCoord { z: 0u8, x: 0u32, y: 0u32 }
+}
+
+test "tile: parent, children, neighbors, and tiles_for_bbox" {
+    let root: TileCoord = TileCoord { z: 0u8, x: 0u32, y: 0u32 }
+    assert tile_parent(root)? is .None
+    assert tile_neighbors(root)?.len() == 0u64
+
+    let c1: [TileCoord; 4] = tile_children(root)?
+    assert c1[0] == TileCoord { z: 1u8, x: 0u32, y: 0u32 }
+    assert c1[1] == TileCoord { z: 1u8, x: 1u32, y: 0u32 }
+    assert c1[2] == TileCoord { z: 1u8, x: 0u32, y: 1u32 }
+    assert c1[3] == TileCoord { z: 1u8, x: 1u32, y: 1u32 }
+
+    // Parent & children Quadkey prefix/suffix invariant
+    let t: TileCoord = TileCoord { z: 3u8, x: 3u32, y: 5u32 }
+    let parent_opt: Option<TileCoord> = tile_parent(t)?
+    assert parent_opt == .Some(TileCoord { z: 2u8, x: 1u32, y: 2u32 })
+    let kids: [TileCoord; 4] = tile_children(t)?
+    assert tile_to_quadkey(kids[0])? == "2130"
+    assert tile_to_quadkey(kids[1])? == "2131"
+    assert tile_to_quadkey(kids[2])? == "2132"
+    assert tile_to_quadkey(kids[3])? == "2133"
+    for k in kids {
+        assert tile_parent(k)? == .Some(t)
+    }
+
+    // Neighbors: interior tile at z=3 has 8 neighbors
+    let nbs: Vec<TileCoord> = tile_neighbors(t)?
+    assert nbs.len() == 8u64
+    assert tile_neighbor(t, .N)? == .Some(TileCoord { z: 3u8, x: 3u32, y: 4u32 })
+    assert tile_neighbor(t, .S)? == .Some(TileCoord { z: 3u8, x: 3u32, y: 6u32 })
+    assert tile_neighbor(t, .E)? == .Some(TileCoord { z: 3u8, x: 4u32, y: 5u32 })
+    assert tile_neighbor(t, .W)? == .Some(TileCoord { z: 3u8, x: 2u32, y: 5u32 })
+
+    // North edge (y = 0) and West antimeridian wrap (x = 0 -> x = 7) at z=3
+    let nw_edge: TileCoord = TileCoord { z: 3u8, x: 0u32, y: 0u32 }
+    assert tile_neighbor(nw_edge, .N)? is .None
+    assert tile_neighbor(nw_edge, .NW)? is .None
+    assert tile_neighbor(nw_edge, .NE)? is .None
+    assert tile_neighbor(nw_edge, .W)? == .Some(TileCoord { z: 3u8, x: 7u32, y: 0u32 })
+    assert tile_neighbor(nw_edge, .SW)? == .Some(TileCoord { z: 3u8, x: 7u32, y: 1u32 })
+    assert tile_neighbors(nw_edge)?.len() == 5u64
+
+    // South edge (y = 7) and East antimeridian wrap (x = 7 -> x = 0) at z=3
+    let se_edge: TileCoord = TileCoord { z: 3u8, x: 7u32, y: 7u32 }
+    assert tile_neighbor(se_edge, .S)? is .None
+    assert tile_neighbor(se_edge, .E)? == .Some(TileCoord { z: 3u8, x: 0u32, y: 7u32 })
+    assert tile_neighbors(se_edge)?.len() == 5u64
+
+    // z=1 deduplicates wraparound (only 3 distinct neighbors per tile)
+    assert tile_neighbors(TileCoord { z: 1u8, x: 0u32, y: 0u32 })?.len() == 3u64
+
+    // tiles_for_bbox single-tile exact roundtrip
+    let t_bb: Rect = tile_to_bbox(t)?
+    let exact: Vec<TileCoord> = tiles_for_bbox(t_bb, 3u8)?
+    assert exact.len() == 1u64
+    assert exact[0] == t
+
+    // World bbox at z=2 -> 16 tiles
+    let world: Rect = Rect.from_bounds(-180.0, -WEB_MERCATOR_MAX_LAT, 180.0, WEB_MERCATOR_MAX_LAT)
+    assert tiles_for_bbox(world, 0u8)?.len() == 1u64
+    assert tiles_for_bbox(world, 1u8)?.len() == 4u64
+    assert tiles_for_bbox(world, 2u8)?.len() == 16u64
+    assert tiles_for_bbox(world, 3u8)?.len() == 64u64
+}
+
+test "tile: error handling and bounds validation" {
+    assert (try TileCoord.new(30u8, 0u32, 0u32)) is .Err(.InvalidZoom { z: 30u8 })
+    assert (try TileCoord.new(2u8, 4u32, 0u32)) is .Err(.TileOutOfBounds { .. })
+    assert (try TileCoord.new(2u8, 0u32, 4u32)) is .Err(.TileOutOfBounds { .. })
+    assert (try lat_lon_to_tile(0.0, 0.0, 30u8)) is .Err(.InvalidZoom { .. })
+    assert (try lat_lon_to_tile(91.0, 0.0, 4u8)) is .Err(.InvalidCoordinate { .. })
+    assert (try lat_lon_to_tile(0.0, 181.0, 4u8)) is .Err(.InvalidCoordinate { .. })
+    assert (try lat_lon_to_tile(std.f64.NAN, 0.0, 4u8)) is .Err(.InvalidCoordinate { .. })
+    assert (try quadkey_to_tile("0124")) is .Err(.InvalidCharacter { byte: 52u8, at: 3u64 })
+    assert (try quadkey_to_tile("012a")) is .Err(.InvalidCharacter { byte: 97u8, at: 3u64 })
+    assert (try quadkey_to_tile("000000000000000000000000000000")) is .Err(.InvalidLength { .. })
+    assert (try tile_children(TileCoord { z: 29u8, x: 0u32, y: 0u32 })) is .Err(.InvalidZoom { z: 30u8 })
+    assert (try morton_to_tile(16u64, 1u8)) is .Err(.TileOutOfBounds { .. })
+    assert (try tiles_for_bbox(Rect.from_bounds(10.0, 10.0, 0.0, 20.0), 4u8)) is .Err(.InvalidBbox)
+    assert (try tiles_for_bbox_with_limit(Rect.from_bounds(-180.0, -85.0, 180.0, 85.0), 10u8, 50u64)) is .Err(.TooManyCells { .. })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_tile_hot_path() -> bool fails { Error } {
+    let t: TileCoord = lat_lon_to_tile(51.5074, -0.1278, 29u8)?
+    let bb: Rect = tile_to_bbox(t)?
+    let buf: [u8; 29] = [0u8; 29]
+    let n: u64 = tile_to_quadkey_buf(t, mut buf)?
+    let t2: TileCoord = quadkey_bytes_to_tile(buf[0u64..n])?
+    let m: u64 = tile_to_morton(t)?
+    let t3: TileCoord = morton_to_tile(m, 29u8)?
+    let p_opt: Option<TileCoord> = tile_parent(t)?
+    let p: TileCoord = p_opt ?? TileCoord { z: 0u8, x: 0u32, y: 0u32 }
+    let kids: [TileCoord; 4] = tile_children(p)?
+    let nb: Option<TileCoord> = tile_neighbor(t, .E)?
+    n == 29u64 && t == t2 && t == t3 && bb.max.x > bb.min.x && kids[0].z == 29u8 && nb.is_some()
+}
+
+test "tile: lat_lon_to_tile/bbox/quadkey_buf/morton/parent/children/neighbor execute with zero heap allocations" {
+    assert zero_alloc_tile_hot_path()?
+}

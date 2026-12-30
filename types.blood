@@ -1,0 +1,268 @@
+/// Core spatial primitives (`Coord`, `Rect`, `Direction`), error diagnostics,
+/// spherical Haversine distance, and shared zero-allocation ASCII helpers.
+namespace geohash_olc
+
+/// IUGG / GRS80 mean Earth radius in meters.
+pub const MEAN_EARTH_RADIUS_METERS: f64 = 6_371_008.8
+
+/// Default safety ceiling for bounding-box cover queries (`2^20` cells).
+pub const DEFAULT_MAX_COVER_CELLS: u64 = 1_048_576u64
+
+priv const DEG_TO_RAD: f64 = std.f64.PI / 180.0
+priv const HALF_DEG_TO_RAD: f64 = 0.5 * (std.f64.PI / 180.0)
+priv const RAD_TO_DEG: f64 = 180.0 / std.f64.PI
+
+/// A 2D geographic coordinate in WGS84 decimal degrees.
+/// Follows `georust/geohash` and RFC 7946: `x` is longitude (`[-180, 180]`), `y` is latitude (`[-90, 90]`).
+@derive(Copy, Eq, Show)
+pub struct Coord {
+    /// Longitude in decimal degrees (`[-180.0, 180.0]`).
+    pub x: f64,
+    /// Latitude in decimal degrees (`[-90.0, 90.0]`).
+    pub y: f64,
+}
+
+/// Construct a `Coord` from `(lon, lat)` matching `(x, y)` order.
+@inline
+pub fn Coord.new(lon: f64, lat: f64) -> Coord {
+    Coord { x: lon, y: lat }
+}
+
+/// Construct a `Coord` from `(lat, lon)` order.
+@inline
+pub fn Coord.from_lat_lon(lat: f64, lon: f64) -> Coord {
+    Coord { x: lon, y: lat }
+}
+
+/// Return longitude (`x`) in decimal degrees.
+@inline
+pub fn Coord.lon(c: Coord) -> f64 {
+    c.x
+}
+
+/// Return latitude (`y`) in decimal degrees.
+@inline
+pub fn Coord.lat(c: Coord) -> f64 {
+    c.y
+}
+
+/// Return `true` when `c` has finite coordinates within `lon in [-180, 180]` and `lat in [-90, 90]`.
+@inline
+pub fn Coord.is_valid(c: Coord) -> bool {
+    c.x.is_finite()
+        && c.y.is_finite()
+        && c.x >= -180.0
+        && c.x <= 180.0
+        && c.y >= -90.0
+        && c.y <= 90.0
+}
+
+/// An axis-aligned geographic bounding box defined by its southwest (`min`) and northeast (`max`) corners.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    /// Southwest corner (`min_lon`, `min_lat`).
+    pub min: Coord,
+    /// Northeast corner (`max_lon`, `max_lat`).
+    pub max: Coord,
+}
+
+/// Construct a normalized `Rect` from two opposite corners (ordering `min <= max` per axis).
+@inline
+pub fn Rect.new(a: Coord, b: Coord) -> Rect {
+    let min_x: f64 = if a.x <= b.x { a.x } else { b.x }
+    let max_x: f64 = if a.x <= b.x { b.x } else { a.x }
+    let min_y: f64 = if a.y <= b.y { a.y } else { b.y }
+    let max_y: f64 = if a.y <= b.y { b.y } else { a.y }
+    Rect {
+        min: Coord { x: min_x, y: min_y },
+        max: Coord { x: max_x, y: max_y },
+    }
+}
+
+/// Construct a `Rect` from explicit `(min_lon, min_lat, max_lon, max_lat)` bounds without reordering.
+@inline
+pub fn Rect.from_bounds(min_lon: f64, min_lat: f64, max_lon: f64, max_lat: f64) -> Rect {
+    Rect {
+        min: Coord { x: min_lon, y: min_lat },
+        max: Coord { x: max_lon, y: max_lat },
+    }
+}
+
+/// Return the midpoint coordinate of `r`.
+@inline
+pub fn Rect.center(r: Rect) -> Coord {
+    Coord {
+        x: (r.min.x + r.max.x) * 0.5,
+        y: (r.min.y + r.max.y) * 0.5,
+    }
+}
+
+/// Return the longitudinal span (`max.x - min.x`) of `r` in degrees.
+@inline
+pub fn Rect.width(r: Rect) -> f64 {
+    r.max.x - r.min.x
+}
+
+/// Return the latitudinal span (`max.y - min.y`) of `r` in degrees.
+@inline
+pub fn Rect.height(r: Rect) -> f64 {
+    r.max.y - r.min.y
+}
+
+/// Return `true` if `c` lies inside or on the closed boundary of `r`.
+@inline
+pub fn Rect.contains(r: Rect, c: Coord) -> bool {
+    c.x >= r.min.x && c.x <= r.max.x && c.y >= r.min.y && c.y <= r.max.y
+}
+
+/// Return `true` when both corners of `r` are valid WGS84 coordinates with `min <= max`.
+@inline
+pub fn Rect.is_valid(r: Rect) -> bool {
+    r.min.is_valid() && r.max.is_valid() && r.min.x <= r.max.x && r.min.y <= r.max.y
+}
+
+/// Eight cardinal and intercardinal compass directions for neighbor lookups.
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    /// North (`+lat`, `0 lon`).
+    N,
+    /// Northeast (`+lat`, `+lon`).
+    NE,
+    /// East (`0 lat`, `+lon`).
+    E,
+    /// Southeast (`-lat`, `+lon`).
+    SE,
+    /// South (`-lat`, `0 lon`).
+    S,
+    /// Southwest (`-lat`, `-lon`).
+    SW,
+    /// West (`0 lat`, `-lon`).
+    W,
+    /// Northwest (`+lat`, `-lon`).
+    NW,
+}
+
+/// Convert `d` to a `(dlat, dlon)` floating-point unit offset tuple matching `georust/geohash`.
+@inline
+pub fn Direction.to_tuple(d: Direction) -> (f64, f64) {
+    match d {
+        .SW => (-1.0, -1.0),
+        .S => (-1.0, 0.0),
+        .SE => (-1.0, 1.0),
+        .W => (0.0, -1.0),
+        .E => (0.0, 1.0),
+        .NW => (1.0, -1.0),
+        .N => (1.0, 0.0),
+        .NE => (1.0, 1.0),
+    }
+}
+
+/// Convert `d` to an integer `(dlat, dlon)` step in `{-1, 0, 1}`.
+@inline
+pub fn Direction.to_step(d: Direction) -> (i64, i64) {
+    match d {
+        .SW => (-1i64, -1i64),
+        .S => (-1i64, 0i64),
+        .SE => (-1i64, 1i64),
+        .W => (0i64, -1i64),
+        .E => (0i64, 1i64),
+        .NW => (1i64, -1i64),
+        .N => (1i64, 0i64),
+        .NE => (1i64, 1i64),
+    }
+}
+
+/// Unified error type returned by Geohash, Open Location Code, and Slippy Tile / Quadkey operations.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// Coordinate is NaN, infinite, or outside `lon in [-180, 180]`, `lat in [-90, 90]`.
+    InvalidCoordinate { pub lon: f64, pub lat: f64 },
+    /// Length, precision, or bit count is outside the accepted bounds `[min, max]`, or buffer too small.
+    InvalidLength { pub len: u64, pub min: u64, pub max: u64 },
+    /// Encountered an invalid byte `byte` at offset `at`.
+    InvalidCharacter { pub byte: u8, pub at: u64 },
+    /// Input string or byte slice was empty where a non-empty code was required.
+    EmptyInput,
+    /// Input is not a valid full Open Location Code.
+    InvalidOlcCode,
+    /// Input is not a valid short (or recoverable full) Open Location Code.
+    InvalidOlcShortCode,
+    /// Padded Open Location Codes (containing `'0'`) cannot be shortened.
+    CannotShortenPaddedCode,
+    /// Open Location Code is shorter than the minimum trimmable length (`6`).
+    CodeTooShortToShorten { pub len: u64 },
+    /// Slippy tile zoom level is outside `0..=29` (or cannot descend past `29`).
+    InvalidZoom { pub z: u8 },
+    /// Tile `(x, y)` coordinates exceed `2^z - 1`.
+    TileOutOfBounds { pub z: u8, pub x: u32, pub y: u32 },
+    /// Bounding box contains invalid coordinates or inverted bounds (`min > max`).
+    InvalidBbox,
+    /// Bounding box cover would exceed the configured safety limit `limit`.
+    TooManyCells { pub count: u64, pub limit: u64 },
+}
+
+/// Format an `Error` as a human-readable diagnostic string.
+pub fn Error.format(e: Error) -> str {
+    match e {
+        .InvalidCoordinate { lon, lat } => "invalid coordinate: lon=${lon}, lat=${lat}",
+        .InvalidLength { len, min, max } => "invalid length ${len}: expected within [${min}, ${max}]",
+        .InvalidCharacter { byte, at } => "invalid character byte ${byte} at offset ${at}",
+        .EmptyInput => "input must not be empty",
+        .InvalidOlcCode => "code must be a valid full Open Location Code",
+        .InvalidOlcShortCode => "code must be a valid short Open Location Code",
+        .CannotShortenPaddedCode => "cannot shorten a padded Open Location Code",
+        .CodeTooShortToShorten { len } => "code length ${len} is shorter than minimum trimmable length 6",
+        .InvalidZoom { z } => "invalid zoom level ${z}: expected 0..=29",
+        .TileOutOfBounds { z, x, y } => "tile (${x}, ${y}) is out of bounds for zoom ${z}",
+        .InvalidBbox => "invalid bounding box (non-finite, out of range, or min > max)",
+        .TooManyCells { count, limit } => "bounding box requires ${count} cells, exceeding limit ${limit}",
+    }
+}
+
+/// Normalize a longitude difference in degrees into `[-180.0, 180.0]` for shortest spherical arc.
+@inline
+priv fn delta_lon_deg(lon1: f64, lon2: f64) -> f64 {
+    let raw: f64 = lon2 - lon1
+    if raw > -180.0 && raw <= 180.0 {
+        return raw
+    }
+    let d: f64 = (raw + 180.0).rem_euclid(360.0) - 180.0
+    if d == -180.0 && raw > 0.0 { 180.0 } else { d }
+}
+
+/// Great-circle spherical distance between `a` and `b` in meters using the Haversine formula
+/// and the IUGG/GRS80 mean Earth radius (`6_371_008.8 m`).
+/// Correctly wraps across the ±180° antimeridian; returns `std.f64.NAN` if any component is non-finite.
+@inline
+pub fn haversine_meters(a: Coord, b: Coord) -> f64 {
+    if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+        return std.f64.NAN
+    }
+    let phi1: f64 = a.y * DEG_TO_RAD
+    let phi2: f64 = b.y * DEG_TO_RAD
+    let s_dphi: f64 = ((b.y - a.y) * HALF_DEG_TO_RAD).sin()
+    let s_dlam: f64 = (delta_lon_deg(a.x, b.x) * HALF_DEG_TO_RAD).sin()
+    let h: f64 = s_dphi * s_dphi + phi1.cos() * phi2.cos() * s_dlam * s_dlam
+    let h_clamped: f64 = h.min(1.0).max(0.0)
+    (2.0 * MEAN_EARTH_RADIUS_METERS) * h_clamped.sqrt().asin()
+}
+
+/// Build an owned `str` from the first `len` ASCII bytes of `buf`.
+/// Stays inline with zero heap allocations whenever `len <= 23`.
+@inline
+priv fn ascii_buf_to_str(buf: [u8], len: u64) -> str requires len <= buf.len {
+    let out: str = if len <= 23u64 { "" } else { std.text.with_capacity(len) }
+    for i in 0u64..len {
+        let ch: u8 = buf[i]
+        if ch < 128u8 {
+            out.push_byte(ch)
+        }
+    }
+    out
+}
+
+/// Uppercase an ASCII lowercase letter (`'a'..'z'` -> `'A'..'Z'`), leaving other bytes unchanged.
+@inline
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}

@@ -1,0 +1,315 @@
+/// Comprehensive Geohash and spatial utilities test suite:
+/// ports `georust/geohash` vectors (`src/lib.rs`, `src/core.rs`, `tests/base.rs`, and 64
+/// `tests/testcases.csv` vectors covering all 32 prefix buckets), neighbor wrapping/clamping,
+/// bbox coverage, Haversine distance, error diagnostics, and `@budget(max_heap_allocs: 0)` proofs.
+namespace geohash_olc
+
+priv fn gh_near(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+priv fn check_gh_case(expected: str, lat: f64, lon: f64) -> bool fails { Error } {
+    let c: Coord = Coord { x: lon, y: lat }
+    let encoded: str = encode(c, 12u64)?
+    if encoded != expected {
+        return false
+    }
+    let (dec_c, lat_err, lon_err) = decode(expected)?
+    let diff: f64 = 1.0e-5
+    gh_near(dec_c.x, lon, diff) && gh_near(dec_c.y, lat, diff) && lat_err > 0.0 && lon_err > 0.0
+}
+
+test "geohash: georust/geohash doc & core encode/decode vectors" {
+    let slo: Coord = Coord { x: -120.6623, y: 35.3003 }
+    assert encode(slo, 5u64)? == "9q60y"
+    assert encode(slo, 10u64)? == "9q60y60rhs"
+    assert encode(slo, 12u64)? == "9q60y60rhsgg"
+
+    let (c5, lat_e5, lon_e5) = decode("9q60y")?
+    assert gh_near(c5.x, -120.651_855_468_75, 1.0e-12)
+    assert gh_near(c5.y, 35.310_058_593_75, 1.0e-12)
+    assert gh_near(lat_e5, 0.021_972_656_25, 1.0e-12)
+    assert gh_near(lon_e5, 0.021_972_656_25, 1.0e-12)
+
+    let (c10, lat_e10, lon_e10) = decode("9q60y60rhs")?
+    assert gh_near(c10.x, -120.662_299_990_653_99, 1.0e-12)
+    assert gh_near(c10.y, 35.300_298_035_144_806, 1.0e-12)
+    assert gh_near(lat_e10, 0.000_002_682_209_014_892_578, 1.0e-12)
+    assert gh_near(lon_e10, 0.000_005_364_418_029_785_156, 1.0e-12)
+
+    let taiyuan: Coord = Coord { x: 112.5584, y: 37.8324 }
+    assert encode(taiyuan, 9u64)? == "ww8p1r4t8"
+    let (cw, lat_ew, lon_ew) = decode("ww8p1r4t8")?
+    assert gh_near(cw.x, 112.558_386, 1.0e-5)
+    assert gh_near(cw.y, 37.832_386, 1.0e-5)
+    assert gh_near(lat_ew, 0.000_021_457, 1.0e-5)
+    assert gh_near(lon_ew, 0.000_021_457, 1.0e-5)
+
+    // Even length (4 = 20 bits: 10 lat bits, 10 lon bits -> lon_err = 2 * lat_err)
+    let (cm, lat_em, lon_em) = decode("9g3q")?
+    assert gh_near(cm.x, -99.316_406_25, 1.0e-10)
+    assert gh_near(cm.y, 19.423_828_125, 1.0e-10)
+    assert gh_near(lat_em, 0.087_890_625, 1.0e-10)
+    assert gh_near(lon_em, 0.175_781_25, 1.0e-10)
+
+    let det: DecodedGeohash = decode_detail("9g3q")?
+    assert det.coord == cm && det.lat_err == lat_em && det.lon_err == lon_em
+    assert det.bbox.contains(cm)
+    assert gh_near(det.bbox.height(), 2.0 * lat_em, 1.0e-12)
+    assert gh_near(det.bbox.width(), 2.0 * lon_em, 1.0e-12)
+}
+
+test "geohash: 64 official georust/geohash testcases.csv vectors across all 32 Base32 prefixes" {
+    assert check_gh_case("sb54v4xk18jg", 0.497818518, 38.198505253)?
+    assert check_gh_case("00upjeyjb54g", -84.529178182, -174.125057287)?
+    assert check_gh_case("kkfwu0udnhxm", -17.090238388, 14.947853282)?
+    assert check_gh_case("gp2cx4ywjhyj", 86.06108453, -43.628546008)?
+    assert check_gh_case("h0g4tmrp0cut", -85.311745894, 4.459114168)?
+    assert check_gh_case("v471duxnbttv", 57.945830289, 49.349241965)?
+    assert check_gh_case("h78n33z47k3j", -69.203844118, 11.314685805)?
+    assert check_gh_case("gvtw7yer4bhh", 77.073040753, -3.346243298)?
+    assert check_gh_case("0fqwy0pgxxwj", -76.156584583, -136.834730089)?
+    assert check_gh_case("dj53wuppzfrx", 28.411988257, -85.123100792)?
+    assert check_gh_case("rmbn08wvubcz", -11.597823607, 146.281448853)?
+    assert check_gh_case("qtjucvmdjyhe", -16.010823784, 120.67064801)?
+    assert check_gh_case("9wkcmxuswb2j", 35.419323354, -105.572143468)?
+    assert check_gh_case("9745rntct4xh", 17.482266365, -120.621762327)?
+    assert check_gh_case("fdhmnve3sz53", 57.159413941, -61.222135062)?
+    assert check_gh_case("1w24t6m5t8ew", -54.391332719, -112.262179799)?
+    assert check_gh_case("bxgshxvdqnzj", 89.33987042, -152.372551026)?
+    assert check_gh_case("yhuw9x0p1mt1", 72.901011648, 96.39410362)?
+    assert check_gh_case("7meqy5k9d613", -12.857855257, -28.909737376)?
+    assert check_gh_case("s7dmr5bbdgt3", 20.631055855, 14.722834905)?
+    assert check_gh_case("dcvvrf98dy52", 10.780452593, -47.821303925)?
+    assert check_gh_case("q8ctyc84q5w4", -39.761862556, 114.906271436)?
+    assert check_gh_case("nkt74hxr9w1x", -64.134116191, 108.730725942)?
+    assert check_gh_case("n5wvu36bjft4", -69.294877597, 99.682985421)?
+    assert check_gh_case("2nsg4jn41m0q", -7.882319175, -173.224128085)?
+    assert check_gh_case("vyyj21rx1fer", 83.899684283, 87.197879407)?
+    assert check_gh_case("e5kw627x5zbt", 19.382500173, -38.568029617)?
+    assert check_gh_case("1jzp2jg6wete", -56.349801648, -125.151500328)?
+    assert check_gh_case("uk9uc6muxfrj", 71.160606083, 13.774107755)?
+    assert check_gh_case("x28bhubf8s0b", 2.839043217, 147.514480254)?
+    assert check_gh_case("cvqt5zqkec0e", 75.450760056, -91.935835199)?
+    assert check_gh_case("yemnt0q1n2j1", 64.425373268, 119.75949151)?
+    assert check_gh_case("366n9775zm59", -31.182648256, -120.878132359)?
+    assert check_gh_case("81g9z4dsd5c3", 10.165892946, -174.766986944)?
+    assert check_gh_case("uc0b6d6ycwn3", 50.682496153, 34.918400151)?
+    assert check_gh_case("rjke0e0m3d6u", -14.924012658, 141.350509363)?
+    assert check_gh_case("c7hxfhb25duv", 63.263412836, -117.333484316)?
+    assert check_gh_case("pf6868kkpg71", -77.297727015, 172.381661592)?
+    assert check_gh_case("jjmus7ddmhzw", -59.658095434, 53.27636308)?
+    assert check_gh_case("fhj21u1r0ch5", 67.523180302, -82.5385289)?
+    assert check_gh_case("wedv8upu8zr3", 20.677081069, 116.410831463)?
+    assert check_gh_case("xs33br03w883", 24.252579808, 159.269421738)?
+    assert check_gh_case("muft8ecj0g03", -17.292979155, 82.289003746)?
+    assert check_gh_case("76dfrru731gr", -30.498851637, -29.55832495)?
+    assert check_gh_case("zyymru36bubp", 83.915446347, 177.881387638)?
+    assert check_gh_case("8h6zxpn8we08", 25.263163488, -175.815989102)?
+    assert check_gh_case("khtjesez8m78", -18.694668135, 7.190224189)?
+    assert check_gh_case("t84hn7pujq9t", 0.720326999, 70.598028855)?
+    assert check_gh_case("zushpz5qtnhz", 71.055226408, 174.720260646)?
+    assert check_gh_case("47nufdxy7dt0", -72.27521983, -69.137149187)?
+    assert check_gh_case("wh05jssb4wj9", 23.052095343, 90.248337023)?
+    assert check_gh_case("t3xwqu8zgfrp", 9.562195714, 67.09470629)?
+    assert check_gh_case("eshucf74wrj8", 23.347787328, -15.739012399)?
+    assert check_gh_case("5gm4kyh9uq4j", -71.289949664, -4.003644877)?
+    assert check_gh_case("21y6ndy2cgwp", -34.789432458, -170.916626518)?
+    assert check_gh_case("5sy6qf5fm1rq", -62.874361764, -13.408932436)?
+    assert check_gh_case("65qdv3jykcmc", -26.228778598, -80.62055385)?
+    assert check_gh_case("mc6bcykx83nw", -37.801287909, 82.70029131)?
+    assert check_gh_case("3szq5bzb7j10", -17.222372775, -102.129119318)?
+    assert check_gh_case("61tkmg4wk50k", -35.797860399, -82.360896608)?
+    assert check_gh_case("b7cbx2zs7rzn", 66.186532697, -165.960010429)?
+    assert check_gh_case("jtk7nyrzcjvz", -59.90571157, 73.783887292)?
+    assert check_gh_case("p4f6hwkr22pm", -74.144109778, 138.367673384)?
+    assert check_gh_case("4dhgw38czs9m", -78.126200344, -60.544300755)?
+}
+
+test "geohash: corners, poles, antimeridian, and exact u64 Morton codec" {
+    assert encode(Coord { x: -180.0, y: -90.0 }, 12u64)? == "000000000000"
+    assert encode(Coord { x: 180.0, y: 90.0 }, 12u64)? == "zzzzzzzzzzzz"
+    assert encode(Coord { x: 0.0, y: 0.0 }, 12u64)? == "s00000000000"
+    assert encode(Coord { x: -180.0, y: 90.0 }, 5u64)? == "bpbpb"
+    assert encode(Coord { x: 180.0, y: -90.0 }, 5u64)? == "pbpbp"
+
+    // Full 64-bit Morton roundtrip
+    let h64: u64 = encode_u64_bits(Coord { x: -46.6333, y: -23.5505 }, 64u8)?
+    let (c64, le64, ge64) = decode_u64_bits(h64, 64u8)?
+    assert gh_near(c64.x, -46.6333, 1.0e-7)
+    assert gh_near(c64.y, -23.5505, 1.0e-7)
+    assert le64 > 0.0 && ge64 > 0.0
+
+    // u64 <-> Base32 consistency across precisions 1..=12
+    let sp: Coord = Coord { x: -46.633308, y: -23.550520 }
+    for p in 1u64..=12u64 {
+        let h_str: str = encode(sp, p)?
+        let h_int: u64 = encode_u64(sp, p)?
+        let (parsed_int, parsed_p) = hash_str_to_u64(h_str)?
+        assert parsed_int == h_int && parsed_p == p
+        let (cs, les, ges) = decode(h_str)?
+        let (ci, lei, gei) = decode_u64(h_int, p)?
+        assert cs == ci && les == lei && ges == gei
+    }
+}
+
+test "geohash: neighbors (georust/geohash vectors, antimeridian wrap, and polar clamping)" {
+    let ns1: Neighbors = neighbors("ww8p1r4t8")?
+    assert ns1.sw == "ww8p1r4mr"
+    assert ns1.s == "ww8p1r4t2"
+    assert ns1.se == "ww8p1r4t3"
+    assert ns1.w == "ww8p1r4mx"
+    assert ns1.e == "ww8p1r4t9"
+    assert ns1.nw == "ww8p1r4mz"
+    assert ns1.n == "ww8p1r4tb"
+    assert ns1.ne == "ww8p1r4tc"
+
+    // Antimeridian crossing (-180° -> +180°)
+    let ns2: Neighbors = neighbors("2hb")?
+    assert ns2.sw == "rux"
+    assert ns2.s == "2h8"
+    assert ns2.se == "2h9"
+    assert ns2.w == "ruz"
+    assert ns2.e == "2hc"
+    assert ns2.nw == "rvp"
+    assert ns2.n == "2j0"
+    assert ns2.ne == "2j1"
+    // Reverse antimeridian crossing (+180° -> -180°)
+    assert neighbor("ruz", .E)? == "2hb"
+
+    let ns3: Neighbors = neighbors("9g3m")?
+    assert ns3.sw == "9g3h"
+    assert ns3.s == "9g3k"
+    assert ns3.se == "9g3s"
+    assert ns3.w == "9g3j"
+    assert ns3.e == "9g3t"
+    assert ns3.nw == "9g3n"
+    assert ns3.n == "9g3q"
+    assert ns3.ne == "9g3w"
+
+    let ns4: Neighbors = neighbors("9q60y60rhs")?
+    assert ns4.n == "9q60y60rht"
+    assert ns4.ne == "9q60y60rhv"
+    assert ns4.e == "9q60y60rhu"
+    assert ns4.se == "9q60y60rhg"
+    assert ns4.s == "9q60y60rhe"
+    assert ns4.sw == "9q60y60rh7"
+    assert ns4.w == "9q60y60rhk"
+    assert ns4.nw == "9q60y60rhm"
+
+    // Polar clamping at North Pole (+90°): N clamps to the northernmost row instead of wrapping to South Pole
+    assert neighbor("zzzzz", .N)? == "zzzzz"
+    assert neighbor("zzzzz", .NE)? == "bpbpb"
+    assert neighbor("zzzzz", .E)? == "bpbpb"
+    assert neighbor("bpbpb", .W)? == "zzzzz"
+    assert neighbor("bpbpb", .N)? == "bpbpb"
+    // Polar clamping at South Pole (-90°): S clamps to the southernmost row instead of wrapping to North Pole
+    assert neighbor("00000", .S)? == "00000"
+    assert neighbor("00000", .SW)? == "pbpbp"
+    assert neighbor("00000", .W)? == "pbpbp"
+    assert neighbor("pbpbp", .E)? == "00000"
+    assert neighbor("pbpbp", .S)? == "pbpbp"
+}
+
+test "geohash: geohash_cover_bbox single-cell, multi-cell, full-globe, and limits" {
+    // Exact cell bbox roundtrips to a single cell
+    let cell_bb: Rect = decode_bbox("9q60y")?
+    let single: Vec<str> = geohash_cover_bbox(cell_bb, 5u64)?
+    assert single.len() == 1u64
+    assert single[0] == "9q60y"
+
+    // Degenerate point bbox covers that point's cell
+    let pt: Coord = Coord { x: -46.6333, y: -23.5505 }
+    let pt_cov: Vec<str> = geohash_cover_bbox(Rect { min: pt, max: pt }, 6u64)?
+    assert pt_cov.len() == 1u64
+    assert pt_cov[0] == encode(pt, 6u64)?
+
+    // Full globe at precision 1 = 32 cells, precision 2 = 1024 cells
+    let world: Rect = Rect.from_bounds(-180.0, -90.0, 180.0, 90.0)
+    assert geohash_cover_bbox(world, 1u64)?.len() == 32u64
+    assert geohash_cover_bbox_u64(world, 2u64)?.len() == 1024u64
+
+    // Multi-cell bbox covers a 2x2 neighborhood
+    let sw_bb: Rect = decode_bbox("9g3m")?
+    let ne_bb: Rect = decode_bbox("9g3w")?
+    let combined: Rect = Rect { min: sw_bb.min, max: ne_bb.max }
+    let cov: Vec<str> = geohash_cover_bbox(combined, 4u64)?
+    assert cov.len() == 4u64
+    assert cov.contains("9g3m") && cov.contains("9g3t") && cov.contains("9g3q") && cov.contains("9g3w")
+
+    // Exceeding cell limit fails cleanly instead of OOM
+    assert (try geohash_cover_bbox_with_limit(world, 3u64, 100u64)) is .Err(.TooManyCells { .. })
+    assert (try geohash_cover_bbox(Rect.from_bounds(10.0, 10.0, 5.0, 20.0), 4u64)) is .Err(.InvalidBbox)
+}
+
+test "geohash: invalid inputs, errors, and haversine_meters" {
+    assert (try encode(Coord { x: 117.0, y: 32.0 }, 0u64)) is .Err(.InvalidLength { .. })
+    assert (try encode(Coord { x: 117.0, y: 32.0 }, 13u64)) is .Err(.InvalidLength { .. })
+    assert (try encode(Coord { x: 190.0, y: -80.0 }, 3u64)) is .Err(.InvalidCoordinate { .. })
+    assert (try encode(Coord { x: 100.0, y: -100.0 }, 3u64)) is .Err(.InvalidCoordinate { .. })
+    assert (try encode(Coord { x: std.f64.NAN, y: 50.0 }, 4u64)) is .Err(.InvalidCoordinate { .. })
+    assert (try encode(Coord { x: 100.0, y: std.f64.NAN }, 4u64)) is .Err(.InvalidCoordinate { .. })
+    assert (try encode(Coord { x: std.f64.INFINITY, y: 0.0 }, 4u64)) is .Err(.InvalidCoordinate { .. })
+    assert (try encode(Coord { x: 0.0, y: std.f64.NEG_INFINITY }, 4u64)) is .Err(.InvalidCoordinate { .. })
+    assert (try decode("abcd")) is .Err(.InvalidCharacter { byte: 97u8, at: 0u64 })
+    assert (try decode("WW8P")) is .Err(.InvalidCharacter { .. })
+    assert (try decode("ww8p1r4t8ww8p1r4t8")) is .Err(.InvalidLength { .. })
+    assert (try decode("")) is .Err(.EmptyInput)
+    assert (try decode_bbox("")) is .Err(.EmptyInput)
+    assert (try encode_u64_bits(Coord { x: 0.0, y: 0.0 }, 0u8)) is .Err(.InvalidLength { .. })
+    assert (try encode_u64_bits(Coord { x: 0.0, y: 0.0 }, 65u8)) is .Err(.InvalidLength { .. })
+
+    // Haversine distance checks
+    let zero_d: f64 = haversine_meters(Coord.new(0.0, 0.0), Coord.new(0.0, 0.0))
+    assert zero_d == 0.0
+    // 1 degree along equator ~= 111,195.08 m
+    let deg1: f64 = haversine_meters(Coord.new(0.0, 0.0), Coord.new(1.0, 0.0))
+    assert gh_near(deg1, 111_195.08, 1.0)
+    // Antimeridian crossing: (179.5, 0) to (-179.5, 0) is also 1 degree!
+    let anti: f64 = haversine_meters(Coord.new(179.5, 0.0), Coord.new(-179.5, 0.0))
+    assert gh_near(anti, deg1, 1.0e-6)
+    // London to New York ~= 5,570.2 km
+    let lon_nyc: f64 = haversine_meters(Coord.from_lat_lon(51.5074, -0.1278), Coord.from_lat_lon(40.7128, -74.0060))
+    assert lon_nyc > 5_565_000.0 && lon_nyc < 5_576_000.0
+    // NaN propagates cleanly
+    assert haversine_meters(Coord.new(std.f64.NAN, 0.0), Coord.new(0.0, 0.0)).is_nan()
+
+    // Error.format() and spatial helper coverage
+    let c_pt: Coord = Coord.from_lat_lon(35.3003, -120.6623)
+    assert c_pt.lon() == -120.6623 && c_pt.lat() == 35.3003
+    let r_norm: Rect = Rect.new(Coord.new(10.0, 20.0), Coord.new(-5.0, -10.0))
+    assert r_norm.min == Coord.new(-5.0, -10.0) && r_norm.max == Coord.new(10.0, 20.0)
+    assert Direction.NE.to_tuple() == (1.0, 1.0)
+    assert Direction.SW.to_tuple() == (-1.0, -1.0)
+    assert Error.EmptyInput.format().contains("empty")
+    assert Error.InvalidBbox.format().contains("bounding box")
+    assert Error.InvalidOlcCode.format().contains("Open Location Code")
+    assert Error.InvalidOlcShortCode.format().contains("short")
+    assert Error.CannotShortenPaddedCode.format().contains("padded")
+    assert Error.CodeTooShortToShorten { len: 4u64 }.format().contains("4")
+    assert Error.InvalidZoom { z: 31u8 }.format().contains("31")
+    assert Error.TileOutOfBounds { z: 2u8, x: 5u32, y: 0u32 }.format().contains("5")
+    assert Error.TooManyCells { count: 999u64, limit: 100u64 }.format().contains("999")
+    assert Error.InvalidCoordinate { lon: 200.0, lat: 0.0 }.format().contains("coordinate")
+    assert Error.InvalidLength { len: 13u64, min: 1u64, max: 12u64 }.format().contains("13")
+    assert Error.InvalidCharacter { byte: 97u8, at: 0u64 }.format().contains("97")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_geohash_hot_path() -> bool fails { Error } {
+    let c: Coord = Coord { x: -120.6623, y: 35.3003 }
+    let h: u64 = encode_u64(c, 10u64)?
+    let (dec_c, lat_err, lon_err) = decode_u64(h, 10u64)?
+    let buf: [u8; 12] = [0u8; 12]
+    let n: u64 = encode_into_buf(c, 12u64, mut buf)?
+    let (parsed, plen) = hash_bytes_to_u64(buf[0u64..n])?
+    let nb: u64 = neighbor_u64(parsed, plen, .NE)?
+    let s: str = encode(c, 9u64)?
+    let (sc, _, _) = decode(s)?
+    let d: f64 = haversine_meters(dec_c, sc)
+    n == 12u64 && plen == 12u64 && nb != parsed && lat_err > 0.0 && lon_err > 0.0 && d < 20.0
+}
+
+test "geohash: encode_u64/decode_u64/encode_into_buf/neighbor_u64/haversine execute with zero heap allocations" {
+    assert zero_alloc_geohash_hot_path()?
+}
