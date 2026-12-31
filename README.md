@@ -1,7 +1,7 @@
 # geohash_olc
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/geohash-olc@v0.1.0 --name geohash_olc` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/geohash-olc@v0.2.0 --name geohash_olc` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure Blood `v0.0.26` geospatial spatial indexing library covering **Geohash** (Gustavo Niemeyer Base32 + `u64` Morton bit-interleaving), **Google Open Location Code / Plus Codes** (full base-20 pair + 4×5 grid spec, shortening, and nearest-code recovery), **Bing Maps Quadkey**, **Web Mercator (EPSG:3857) Slippy Map Tiles**, and **spherical Haversine distance**.
@@ -14,7 +14,7 @@ Pure Blood `v0.0.26` geospatial spatial indexing library covering **Geohash** (G
 ## Installation
 
 ```sh
-blood pkg add github:Blood-Libs/geohash-olc@v0.1.0 --name geohash_olc
+blood pkg add github:Blood-Libs/geohash-olc@v0.2.0 --name geohash_olc
 ```
 
 ## Quick Start
@@ -124,6 +124,27 @@ let meters: f64 = geohash_olc.haversine_meters(
 - **`decode(hash)` tuple order:** Returns `(Coord, lat_err, lon_err)` (`y` error then `x` error). Use `decode_detail(hash) -> DecodedGeohash` when named fields (`coord`, `lat_err`, `lon_err`, `bbox`) are preferred.
 - **Polar neighbor semantics:** Unlike `georust/geohash` (which wraps latitude across the poles so north of `+90°` jumps to `-90°`), `geohash_olc.neighbor` wraps longitude modulo `360°` across the ±180° antimeridian and clamps latitude at the ±90° poles.
 - **Antimeridian-crossing bboxes:** `geohash_cover_bbox` and `tiles_for_bbox` require `min.x <= max.x && min.y <= max.y`; split antimeridian-crossing boxes into `[min_lon, 180]` and `[-180, max_lon]`.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `geo` 0.30.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`6840682748678261042`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 46-geohash-olc Benchmark Workload (Geohash Encode/Decode/8-Neighbors + Open Location Code Encode/Decode/Shorten/Recover)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.187 ms/call | 0.856 ms/call | **Blood 4.58× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1940 KiB | 2672 KiB | -27% |
+| **Native ELF binary** (stripped release) | 172.1 KiB | 332.5 KiB | -48% |
+| **Release build time** (cold) | 1.9s | 10.4s | 5.5× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.238 ms/call | 1.403 ms/call | **Blood 5.90× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 41.5 KiB / **14.3 KiB** | 66.2 KiB / 26.5 KiB | -46% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 25.6 KiB / **12.1 KiB** | 50.5 KiB / 23.8 KiB | -49% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0` (0.85s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 4.58× faster natively** (`0.187 ms` vs `0.856 ms`) and **Blood is 5.90× faster in WASM32** (-49% `Oz` gz), with `0 unsafe`, `caps: []`, -48% native ELF, and -27% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
