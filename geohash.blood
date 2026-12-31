@@ -1,5 +1,5 @@
 /// Gustavo Niemeyer Base32 Geohash encoder, decoder, Morton u64 bit-interleaving engine,
-/// 8-way integer-grid neighbor lookup (antimeridian wrap ±180°, polar clamp ±90°),
+/// 8-way SWAR Morton-arithmetic neighbor lookup (antimeridian wrap ±180°, polar clamp ±90°),
 /// and bounding-box cell coverage.
 namespace geohash_olc
 
@@ -11,6 +11,10 @@ pub const GEOHASH_MAX_PRECISION: u64 = 12u64
 
 /// Invalid byte sentinel in decode lookup tables.
 priv const GEOHASH_LUT_INVALID: u8 = 255u8
+
+/// Interleaved even/odd bit masks for 64-bit Morton bit-arithmetic.
+priv const MORTON_EVEN_MASK: u64 = 0x5555_5555_5555_5555u64
+priv const MORTON_ODD_MASK: u64 = 0xAAAA_AAAA_AAAA_AAAAu64
 
 /// Gustavo Niemeyer Base32 encoding alphabet (`0123456789bcdefghjkmnpqrstuvwxyz`).
 priv const BASE32_ENCODE: [u8; 32] = [
@@ -43,6 +47,108 @@ priv const BASE32_DECODE: [u8; 256] = [
     255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
 ]
 
+/// Precomputed left-aligned latitude masks (`MORTON_EVEN_MASK << (64 - 2 * lat_bits)`) for precision `0..=12`.
+priv const GEOHASH_LAT_MASK: [u64; 13] = [
+    0u64,
+    0x5000_0000_0000_0000u64,
+    0x5540_0000_0000_0000u64,
+    0x5554_0000_0000_0000u64,
+    0x5555_5000_0000_0000u64,
+    0x5555_5500_0000_0000u64,
+    0x5555_5554_0000_0000u64,
+    0x5555_5555_4000_0000u64,
+    0x5555_5555_5500_0000u64,
+    0x5555_5555_5550_0000u64,
+    0x5555_5555_5555_4000u64,
+    0x5555_5555_5555_5400u64,
+    0x5555_5555_5555_5550u64,
+]
+
+/// Precomputed left-aligned longitude masks (`MORTON_ODD_MASK << (64 - 2 * lon_bits)`) for precision `0..=12`.
+priv const GEOHASH_LON_MASK: [u64; 13] = [
+    0u64,
+    0xA800_0000_0000_0000u64,
+    0xAA80_0000_0000_0000u64,
+    0xAAAA_0000_0000_0000u64,
+    0xAAAA_A000_0000_0000u64,
+    0xAAAA_AA80_0000_0000u64,
+    0xAAAA_AAA8_0000_0000u64,
+    0xAAAA_AAAA_A000_0000u64,
+    0xAAAA_AAAA_AA00_0000u64,
+    0xAAAA_AAAA_AAA8_0000u64,
+    0xAAAA_AAAA_AAAA_8000u64,
+    0xAAAA_AAAA_AAAA_AA00u64,
+    0xAAAA_AAAA_AAAA_AAA0u64,
+]
+
+/// Precomputed LSB step (`1 << (64 - 2 * lat_bits)`) in left-aligned Morton space for precision `0..=12`.
+priv const GEOHASH_LAT_STEP: [u64; 13] = [
+    0u64,
+    1u64 << 60u64,
+    1u64 << 54u64,
+    1u64 << 50u64,
+    1u64 << 44u64,
+    1u64 << 40u64,
+    1u64 << 34u64,
+    1u64 << 30u64,
+    1u64 << 24u64,
+    1u64 << 20u64,
+    1u64 << 14u64,
+    1u64 << 10u64,
+    1u64 << 4u64,
+]
+
+/// Precomputed LSB step (`1 << (65 - 2 * lon_bits)`) in left-aligned Morton space for precision `0..=12`.
+priv const GEOHASH_LON_STEP: [u64; 13] = [
+    0u64,
+    1u64 << 59u64,
+    1u64 << 55u64,
+    1u64 << 49u64,
+    1u64 << 45u64,
+    1u64 << 39u64,
+    1u64 << 35u64,
+    1u64 << 29u64,
+    1u64 << 25u64,
+    1u64 << 19u64,
+    1u64 << 15u64,
+    1u64 << 9u64,
+    1u64 << 5u64,
+]
+
+/// Precomputed exact latitude spans (`180.0 * 2^(-lat_bits)`) for precision `0..=12`.
+priv const GEOHASH_LAT_SPAN: [f64; 13] = [
+    180.0,
+    180.0 / 4.0,
+    180.0 / 32.0,
+    180.0 / 128.0,
+    180.0 / 1024.0,
+    180.0 / 4096.0,
+    180.0 / 32768.0,
+    180.0 / 131072.0,
+    180.0 / 1048576.0,
+    180.0 / 4194304.0,
+    180.0 / 33554432.0,
+    180.0 / 134217728.0,
+    180.0 / 1073741824.0,
+]
+
+/// Precomputed exact longitude spans (`360.0 * 2^(-lon_bits)`) for precision `0..=12`.
+priv const GEOHASH_LON_SPAN: [f64; 13] = [
+    360.0,
+    360.0 / 8.0,
+    360.0 / 32.0,
+    360.0 / 256.0,
+    360.0 / 1024.0,
+    360.0 / 8192.0,
+    360.0 / 32768.0,
+    360.0 / 262144.0,
+    360.0 / 1048576.0,
+    360.0 / 8388608.0,
+    360.0 / 33554432.0,
+    360.0 / 268435456.0,
+    360.0 / 1073741824.0,
+]
+
 /// All eight neighboring geohashes surrounding a cell.
 @derive(Eq, Show)
 pub struct Neighbors {
@@ -68,7 +174,8 @@ pub struct DecodedGeohash {
 // --- Magic-Bits Morton Interleaving (u32 <-> u64) ---
 
 /// Spread the 32 bits of `x` into the even bit positions (`0, 2, 4, ..., 62`) of a `u64`.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn morton_spread(x: u32) -> u64 {
     let v: u64 = x.to_u64()
     v = (v | (v << 16u64)) & 0x0000_ffff_0000_ffffu64
@@ -81,13 +188,15 @@ pub fn morton_spread(x: u32) -> u64 {
 
 /// Interleave `even_bits` (into even positions) and `odd_bits` (into odd positions) into a 64-bit Morton code.
 /// For Geohash, pass `(lat32, lon32)` so longitude occupies the most significant bit (bit 63).
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn morton_interleave(even_bits: u32, odd_bits: u32) -> u64 {
     morton_spread(even_bits) | (morton_spread(odd_bits) << 1u64)
 }
 
 /// Compact the even bit positions (`0, 2, 4, ..., 62`) of `x` into a `u32`.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn morton_squash(x: u64) -> u32 {
     let v: u64 = x & 0x5555_5555_5555_5555u64
     v = (v | (v >> 1u64)) & 0x3333_3333_3333_3333u64
@@ -100,7 +209,8 @@ pub fn morton_squash(x: u64) -> u32 {
 
 /// Deinterleave a 64-bit Morton code into `(even_bits, odd_bits)`.
 /// For Geohash full 64-bit codes, this returns `(lat32, lon32)`.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn morton_deinterleave(x: u64) -> (u32, u32) {
     (morton_squash(x), morton_squash(x >> 1u64))
 }
@@ -108,14 +218,16 @@ pub fn morton_deinterleave(x: u64) -> (u32, u32) {
 // --- Internal Quantization Helpers ---
 
 /// Exact IEEE-754 `2^(-shift)` for `shift in 0..=64` via exponent bit construction.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn pow2_neg(shift: u64) -> f64 requires shift <= 64u64 {
     std.f64.from_bits((1023u64 - shift) << 52u64)
 }
 
 /// Quantize a coordinate `c` in `[-180, 180] x [-90, 90]` into its full 64-bit left-aligned Morton code.
 /// Clamps exact `+90.0` latitude and `+180.0` longitude to `0xffff_ffffu32` (preventing IEEE-754 `2.0` wraparound).
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn coord_to_morton64(c: Coord) -> u64 fails { Error } {
     if !c.is_valid() {
         fail Error.InvalidCoordinate { lon: c.x, lat: c.y }
@@ -126,7 +238,7 @@ priv fn coord_to_morton64(c: Coord) -> u64 fails { Error } {
     } else if lat_norm <= 1.0 {
         0u32
     } else {
-        ((lat_norm.to_bits() >> 20u64) & 0xffff_ffffu64).to_u32()
+        (lat_norm.to_bits() >> 20u64).to_u32()
     }
     let lon_norm: f64 = c.x * 0.002_777_777_777_777_778 + 1.5
     let lon32: u32 = if lon_norm >= 2.0 {
@@ -134,20 +246,22 @@ priv fn coord_to_morton64(c: Coord) -> u64 fails { Error } {
     } else if lon_norm <= 1.0 {
         0u32
     } else {
-        ((lon_norm.to_bits() >> 20u64) & 0xffff_ffffu64).to_u32()
+        (lon_norm.to_bits() >> 20u64).to_u32()
     }
     morton_interleave(lat32, lon32)
 }
 
 /// Reconstruct the lower bound of a quantized 32-bit coordinate over `[-r, r]`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn decode_range(x: u32, r: f64) -> f64 {
-    let p: f64 = std.f64.from_bits((x.to_u64() << 20u64) | (1023u64 << 52u64))
-    2.0 * r * (p - 1.0) - r
+    let p: f64 = std.f64.from_bits((x.to_u64() << 20u64) | 0x3ff0_0000_0000_0000u64)
+    (2.0 * r) * (p - 1.0) - r
 }
 
 /// Decode a right-aligned `bits`-bit Morton integer (`1..=64`) into its exact bounding box `Rect`.
 @inline
+@overflow(wrap)
 priv fn bbox_from_morton_bits(hash: u64, bits: u64) -> Rect requires bits >= 1u64 && bits <= 64u64 {
     let full_hash: u64 = if bits == 64u64 { hash } else { hash << (64u64 - bits) }
     let (lat_int, lon_int) = morton_deinterleave(full_hash)
@@ -163,8 +277,23 @@ priv fn bbox_from_morton_bits(hash: u64, bits: u64) -> Rect requires bits >= 1u6
     }
 }
 
+/// Decode a left-aligned 64-bit Morton code at Base32 `precision` (`1..=12`) into its bounding `Rect`.
+@inline(always)
+@overflow(wrap)
+priv fn bbox_from_full_precision(full_hash: u64, precision: u64) -> Rect requires precision >= 1u64 && precision <= 12u64 {
+    let (lat_int, lon_int) = morton_deinterleave(full_hash)
+    let lat: f64 = decode_range(lat_int, 90.0)
+    let lon: f64 = decode_range(lon_int, 180.0)
+    let lat_span: f64 = GEOHASH_LAT_SPAN[precision]
+    let lon_span: f64 = GEOHASH_LON_SPAN[precision]
+    Rect {
+        min: Coord { x: lon, y: lat },
+        max: Coord { x: lon + lon_span, y: lat + lat_span },
+    }
+}
+
 /// Compute `(center, lat_err, lon_err)` from a decoded bounding box `Rect`.
-@inline
+@inline(always)
 priv fn center_and_errors(rect: Rect) -> (Coord, f64, f64) {
     let cx: f64 = (rect.min.x + rect.max.x) * 0.5
     let cy: f64 = (rect.min.y + rect.max.y) * 0.5
@@ -173,10 +302,87 @@ priv fn center_and_errors(rect: Rect) -> (Coord, f64, f64) {
     (Coord { x: cx, y: cy }, lat_err, lon_err)
 }
 
+/// Format a left-aligned 64-bit Morton code's top `precision` 5-bit Base32 groups into `out[0..precision]`.
+@inline(always)
+@overflow(wrap)
+priv fn full_morton_to_buf(full: u64, precision: u64, mut out: [u8])
+    requires precision >= 1u64 && precision <= 12u64 && out.len >= precision
+{
+    let cur: u64 = full
+    for i in 0u64..precision {
+        let idx: u64 = (cur >> 59u64) & 31u64
+        out[i] = BASE32_ENCODE[idx]
+        cur <<= 5u64
+    }
+}
+
+/// Format a neighbor `nb` relative to `base_full` by patching only the changed suffix bytes inside `buf`
+/// (typically just 1 byte — zero loop on the common case!), then restoring `buf` from `base_bytes`.
+@inline(always)
+@overflow(wrap)
+priv fn format_neighbor_delta(
+    nb: u64,
+    base_full: u64,
+    base_bytes: [u8],
+    precision: u64,
+    last_shift: u64,
+    not_last_mask: u64,
+    mut buf: [u8],
+) -> str requires precision >= 1u64 && precision <= 12u64 && base_bytes.len >= precision && buf.len >= precision {
+    let diff: u64 = nb ^ base_full
+    if diff == 0u64 {
+        return ascii_buf_to_str(buf, precision)
+    }
+    if (diff & not_last_mask) == 0u64 {
+        let last_i: u64 = precision - 1u64
+        let saved: u8 = buf[last_i]
+        buf[last_i] = BASE32_ENCODE[(nb >> last_shift) & 31u64]
+        let res: str = ascii_buf_to_str(buf, precision)
+        buf[last_i] = saved
+        return res
+    }
+    // Exact floor(lz / 5) for lz in 0..=63: (lz * 13) >> 6 (100% branchless, zero division).
+    let start: u64 = (diff.leading_zeros() * 13u64) >> 6u64
+    if start < precision {
+        let cur: u64 = nb << (start * 5u64)
+        for i in start..precision {
+            buf[i] = BASE32_ENCODE[(cur >> 59u64) & 31u64]
+            cur <<= 5u64
+        }
+        let res: str = ascii_buf_to_str(buf, precision)
+        for i in start..precision {
+            buf[i] = base_bytes[i]
+        }
+        return res
+    }
+    ascii_buf_to_str(buf, precision)
+}
+
+/// Parse validated Base32 bytes (`1 <= bytes.len <= 12`) directly into a left-aligned 64-bit Morton code.
+@inline(always)
+@overflow(wrap)
+priv fn parse_base32_full(bytes: [u8]) -> u64
+    fails { Error }
+    requires bytes.len >= 1u64 && bytes.len <= 12u64
+{
+    let n: u64 = bytes.len
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let ch: u8 = bytes[i]
+        let val: u8 = BASE32_DECODE[ch.to_u64()]
+        if val == GEOHASH_LUT_INVALID {
+            fail Error.InvalidCharacter { byte: ch, at: i }
+        }
+        acc = (acc << 5u64) | val.to_u64()
+    }
+    acc << (64u64 - n * 5u64)
+}
+
 // --- Public Integer / Zero-Allocation Geohash API ---
 
 /// Encode `c` to a right-aligned `(5 * precision)`-bit Morton `u64` (`precision in 1..=12`, zero allocations).
 @inline
+@overflow(wrap)
 pub fn encode_u64(c: Coord, precision: u64) -> u64 fails { Error } {
     if precision < GEOHASH_MIN_PRECISION || precision > GEOHASH_MAX_PRECISION {
         fail Error.InvalidLength { len: precision, min: GEOHASH_MIN_PRECISION, max: GEOHASH_MAX_PRECISION }
@@ -187,6 +393,7 @@ pub fn encode_u64(c: Coord, precision: u64) -> u64 fails { Error } {
 
 /// Encode `c` to a right-aligned `bits`-bit Morton `u64` (`bits in 1..=64`, zero allocations).
 @inline
+@overflow(wrap)
 pub fn encode_u64_bits(c: Coord, bits: u8) -> u64 fails { Error } {
     let b: u64 = bits.to_u64()
     if b < 1u64 || b > 64u64 {
@@ -198,11 +405,12 @@ pub fn encode_u64_bits(c: Coord, bits: u8) -> u64 fails { Error } {
 
 /// Decode a right-aligned `(5 * precision)`-bit Geohash `u64` into its bounding `Rect` (zero allocations).
 @inline
+@overflow(wrap)
 pub fn decode_bbox_u64(hash: u64, precision: u64) -> Rect fails { Error } {
     if precision < GEOHASH_MIN_PRECISION || precision > GEOHASH_MAX_PRECISION {
         fail Error.InvalidLength { len: precision, min: GEOHASH_MIN_PRECISION, max: GEOHASH_MAX_PRECISION }
     }
-    bbox_from_morton_bits(hash, precision * 5u64)
+    bbox_from_full_precision(hash << (64u64 - precision * 5u64), precision)
 }
 
 /// Decode a right-aligned `(5 * precision)`-bit Geohash `u64` into `(Coord, lat_err, lon_err)` (zero allocations).
@@ -231,6 +439,7 @@ pub fn decode_u64_bits(hash: u64, bits: u8) -> (Coord, f64, f64) fails { Error }
 
 /// Parse a Base32 Geohash byte slice into `(int_hash, precision)` using the O(1) 256-byte LUT (zero allocations).
 @inline
+@overflow(wrap)
 pub fn hash_bytes_to_u64(bytes: [u8]) -> (u64, u64) fails { Error } {
     let n: u64 = bytes.len
     if n == 0u64 {
@@ -261,6 +470,7 @@ pub fn hash_str_to_u64(hash: str) -> (u64, u64) fails { Error } {
 /// Format a right-aligned `(5 * precision)`-bit Geohash integer into `out[0..precision]` (zero allocations).
 /// Returns `precision` (bytes written).
 @inline
+@overflow(wrap)
 pub fn u64_to_hash_buf(hash: u64, precision: u64, mut out: [u8]) -> u64 fails { Error } {
     if precision < GEOHASH_MIN_PRECISION || precision > GEOHASH_MAX_PRECISION {
         fail Error.InvalidLength { len: precision, min: GEOHASH_MIN_PRECISION, max: GEOHASH_MAX_PRECISION }
@@ -268,94 +478,123 @@ pub fn u64_to_hash_buf(hash: u64, precision: u64, mut out: [u8]) -> u64 fails { 
     if out.len < precision {
         fail Error.InvalidLength { len: out.len, min: precision, max: GEOHASH_MAX_PRECISION }
     }
-    let shift: u64 = (precision - 1u64) * 5u64
-    for i in 0u64..precision {
-        let idx: u64 = (hash >> shift) & 31u64
-        out[i] = BASE32_ENCODE[idx]
-        if shift >= 5u64 {
-            shift -= 5u64
-        }
-    }
+    full_morton_to_buf(hash << (64u64 - precision * 5u64), precision, mut out)
     precision
 }
 
 /// Encode `c` directly into `out[0..precision]` as Base32 ASCII bytes (zero heap allocations).
 /// Returns `precision` (bytes written).
 @inline
+@overflow(wrap)
 pub fn encode_into_buf(c: Coord, precision: u64, mut out: [u8]) -> u64 fails { Error } {
-    let hash: u64 = encode_u64(c, precision)?
-    u64_to_hash_buf(hash, precision, mut out)?
+    if precision < GEOHASH_MIN_PRECISION || precision > GEOHASH_MAX_PRECISION {
+        fail Error.InvalidLength { len: precision, min: GEOHASH_MIN_PRECISION, max: GEOHASH_MAX_PRECISION }
+    }
+    if out.len < precision {
+        fail Error.InvalidLength { len: out.len, min: precision, max: GEOHASH_MAX_PRECISION }
+    }
+    let full: u64 = coord_to_morton64(c)?
+    full_morton_to_buf(full, precision, mut out)
+    precision
 }
 
-/// Compute the neighboring cell of `hash` at `precision` in direction `dir` using exact integer-grid arithmetic.
-/// Wraps east/west cleanly across the ±180° antimeridian and clamps north/south at the ±90° poles (zero allocations).
+/// Compute the neighboring cell of `hash` at `precision` in direction `dir` using exact SWAR Morton bit-arithmetic
+/// (zero deinterleave, zero re-interleave, zero heap allocations).
+/// Wraps east/west cleanly across the ±180° antimeridian and clamps north/south at the ±90° poles.
 @inline
+@overflow(wrap)
 pub fn neighbor_u64(hash: u64, precision: u64, dir: Direction) -> u64 fails { Error } {
     if precision < GEOHASH_MIN_PRECISION || precision > GEOHASH_MAX_PRECISION {
         fail Error.InvalidLength { len: precision, min: GEOHASH_MIN_PRECISION, max: GEOHASH_MAX_PRECISION }
     }
-    let bits: u64 = precision * 5u64
-    let lat_bits: u64 = bits >> 1u64
-    let lon_bits: u64 = bits - lat_bits
-    let full: u64 = hash << (64u64 - bits)
-    let (lat32, lon32) = morton_deinterleave(full)
-
-    let lat_shift: u64 = 32u64 - lat_bits
-    let lon_shift: u64 = 32u64 - lon_bits
-    let lat_grid: u64 = lat32.to_u64() >> lat_shift
-    let lon_grid: u64 = lon32.to_u64() >> lon_shift
-
-    let lat_max: u64 = (1u64 << lat_bits) - 1u64
-    let lon_max: u64 = (1u64 << lon_bits) - 1u64
+    let tail_shift: u64 = 64u64 - precision * 5u64
+    let full: u64 = hash << tail_shift
+    let lat_mask: u64 = GEOHASH_LAT_MASK[precision]
+    let lon_mask: u64 = GEOHASH_LON_MASK[precision]
+    let lat_step: u64 = GEOHASH_LAT_STEP[precision]
+    let lon_step: u64 = GEOHASH_LON_STEP[precision]
+    let lat0: u64 = full & lat_mask
+    let lon0: u64 = full & lon_mask
     let (dlat, dlon) = dir.to_step()
 
     // Polar clamping at [-90, +90]: never wrap North Pole to South Pole.
     let next_lat: u64 = if dlat < 0i64 {
-        if lat_grid == 0u64 { 0u64 } else { lat_grid - 1u64 }
+        if lat0 == 0u64 { 0u64 } else { (lat0 - lat_step) & lat_mask }
     } else if dlat > 0i64 {
-        if lat_grid == lat_max { lat_max } else { lat_grid + 1u64 }
+        if lat0 == lat_mask { lat_mask } else { ((lat0 | MORTON_ODD_MASK) + lat_step) & lat_mask }
     } else {
-        lat_grid
+        lat0
     }
 
-    // Antimeridian wrapping at [-180, +180]: wrap modulo 2^lon_bits.
+    // Antimeridian wrapping at [-180, +180]: branchless wrap modulo 2^lon_bits.
     let next_lon: u64 = if dlon < 0i64 {
-        if lon_grid == 0u64 { lon_max } else { lon_grid - 1u64 }
+        (lon0 - lon_step) & lon_mask
     } else if dlon > 0i64 {
-        if lon_grid == lon_max { 0u64 } else { lon_grid + 1u64 }
+        ((lon0 | MORTON_EVEN_MASK) + lon_step) & lon_mask
     } else {
-        lon_grid
+        lon0
     }
 
-    let next_lat32: u32 = (next_lat << lat_shift).to_u32()
-    let next_lon32: u32 = (next_lon << lon_shift).to_u32()
-    let next_full: u64 = morton_interleave(next_lat32, next_lon32)
-    next_full >> (64u64 - bits)
+    (next_lat | next_lon) >> tail_shift
 }
 
 // --- Public String Geohash API ---
 
 /// Encode a WGS84 coordinate `c` into a Base32 Geohash string of length `precision` (`1..=12`).
 @inline
+@overflow(wrap)
 pub fn encode(c: Coord, precision: u64) -> str fails { Error } {
+    if precision < GEOHASH_MIN_PRECISION || precision > GEOHASH_MAX_PRECISION {
+        fail Error.InvalidLength { len: precision, min: GEOHASH_MIN_PRECISION, max: GEOHASH_MAX_PRECISION }
+    }
+    let full: u64 = coord_to_morton64(c)?
     let buf: [u8; 12] = [0u8; 12]
-    let n: u64 = encode_into_buf(c, precision, mut buf)?
-    ascii_buf_to_str(buf, n)
+    full_morton_to_buf(full, precision, mut buf)
+    ascii_buf_to_str(buf, precision)
 }
 
 /// Decode a Base32 Geohash string into its bounding box `Rect`.
 @inline
+@overflow(wrap)
 pub fn decode_bbox(hash: str) -> Rect fails { Error } {
-    let (int_hash, precision) = hash_str_to_u64(hash)?
-    bbox_from_morton_bits(int_hash, precision * 5u64)
+    let bytes: [u8] = hash
+    let precision: u64 = bytes.len
+    if precision == 0u64 {
+        fail Error.EmptyInput
+    }
+    if precision > GEOHASH_MAX_PRECISION {
+        fail Error.InvalidLength { len: precision, min: GEOHASH_MIN_PRECISION, max: GEOHASH_MAX_PRECISION }
+    }
+    let full: u64 = parse_base32_full(bytes)?
+    bbox_from_full_precision(full, precision)
 }
 
 /// Decode a Base32 Geohash string into `(Coord, lat_err, lon_err)`, where `lat_err` and `lon_err`
 /// are the half-height and half-width of the cell in degrees.
 @inline
+@overflow(wrap)
 pub fn decode(hash: str) -> (Coord, f64, f64) fails { Error } {
-    let rect: Rect = decode_bbox(hash)?
-    center_and_errors(rect)
+    let bytes: [u8] = hash
+    let precision: u64 = bytes.len
+    if precision == 0u64 {
+        fail Error.EmptyInput
+    }
+    if precision > GEOHASH_MAX_PRECISION {
+        fail Error.InvalidLength { len: precision, min: GEOHASH_MIN_PRECISION, max: GEOHASH_MAX_PRECISION }
+    }
+    let full: u64 = parse_base32_full(bytes)?
+    let (lat_int, lon_int) = morton_deinterleave(full)
+    let lat: f64 = decode_range(lat_int, 90.0)
+    let lon: f64 = decode_range(lon_int, 180.0)
+    let lat_span: f64 = GEOHASH_LAT_SPAN[precision]
+    let lon_span: f64 = GEOHASH_LON_SPAN[precision]
+    let lat_max: f64 = lat + lat_span
+    let lon_max: f64 = lon + lon_span
+    (
+        Coord { x: (lon + lon_max) * 0.5, y: (lat + lat_max) * 0.5 },
+        (lat_max - lat) * 0.5,
+        (lon_max - lon) * 0.5,
+    )
 }
 
 /// Decode a Base32 Geohash string into a named `DecodedGeohash` struct (center, errors, and bounding box).
@@ -366,36 +605,91 @@ pub fn decode_detail(hash: str) -> DecodedGeohash fails { Error } {
     DecodedGeohash { coord, lat_err, lon_err, bbox }
 }
 
-/// Format an integer Geohash `(hash, precision)` as an inline Base32 string.
-@inline
-priv fn u64_to_hash_str(hash: u64, precision: u64) -> str fails { Error } {
-    let buf: [u8; 12] = [0u8; 12]
-    let n: u64 = u64_to_hash_buf(hash, precision, mut buf)?
-    ascii_buf_to_str(buf, n)
-}
-
 /// Find the neighboring Geohash of `hash` in direction `dir`.
 /// Wraps east/west at ±180° and clamps north/south at ±90°.
 @inline
+@overflow(wrap)
 pub fn neighbor(hash: str, dir: Direction) -> str fails { Error } {
-    let (int_hash, precision) = hash_str_to_u64(hash)?
-    let next: u64 = neighbor_u64(int_hash, precision, dir)?
-    u64_to_hash_str(next, precision)?
+    let bytes: [u8] = hash
+    let precision: u64 = bytes.len
+    if precision == 0u64 {
+        fail Error.EmptyInput
+    }
+    if precision > GEOHASH_MAX_PRECISION {
+        fail Error.InvalidLength { len: precision, min: GEOHASH_MIN_PRECISION, max: GEOHASH_MAX_PRECISION }
+    }
+    let full: u64 = parse_base32_full(bytes)?
+    let lat_mask: u64 = GEOHASH_LAT_MASK[precision]
+    let lon_mask: u64 = GEOHASH_LON_MASK[precision]
+    let lat_step: u64 = GEOHASH_LAT_STEP[precision]
+    let lon_step: u64 = GEOHASH_LON_STEP[precision]
+    let lat0: u64 = full & lat_mask
+    let lon0: u64 = full & lon_mask
+    let (dlat, dlon) = dir.to_step()
+
+    let next_lat: u64 = if dlat < 0i64 {
+        if lat0 == 0u64 { 0u64 } else { (lat0 - lat_step) & lat_mask }
+    } else if dlat > 0i64 {
+        if lat0 == lat_mask { lat_mask } else { ((lat0 | MORTON_ODD_MASK) + lat_step) & lat_mask }
+    } else {
+        lat0
+    }
+    let next_lon: u64 = if dlon < 0i64 {
+        (lon0 - lon_step) & lon_mask
+    } else if dlon > 0i64 {
+        ((lon0 | MORTON_EVEN_MASK) + lon_step) & lon_mask
+    } else {
+        lon0
+    }
+    let buf: [u8; 12] = [0u8; 12]
+    full_morton_to_buf(next_lat | next_lon, precision, mut buf)
+    ascii_buf_to_str(buf, precision)
 }
 
-/// Find all eight neighboring Geohashes of `hash` (parsing the input once).
+/// Find all eight neighboring Geohashes of `hash` in a single pass using direct SWAR Morton arithmetic
+/// and suffix-delta Base32 formatting (zero deinterleave, zero re-interleave, zero heap allocations).
+@overflow(wrap)
 pub fn neighbors(hash: str) -> Neighbors fails { Error } {
-    let (int_hash, precision) = hash_str_to_u64(hash)?
-    Neighbors {
-        sw: u64_to_hash_str(neighbor_u64(int_hash, precision, .SW)?, precision)?,
-        s: u64_to_hash_str(neighbor_u64(int_hash, precision, .S)?, precision)?,
-        se: u64_to_hash_str(neighbor_u64(int_hash, precision, .SE)?, precision)?,
-        w: u64_to_hash_str(neighbor_u64(int_hash, precision, .W)?, precision)?,
-        e: u64_to_hash_str(neighbor_u64(int_hash, precision, .E)?, precision)?,
-        nw: u64_to_hash_str(neighbor_u64(int_hash, precision, .NW)?, precision)?,
-        n: u64_to_hash_str(neighbor_u64(int_hash, precision, .N)?, precision)?,
-        ne: u64_to_hash_str(neighbor_u64(int_hash, precision, .NE)?, precision)?,
+    let bytes: [u8] = hash
+    let precision: u64 = bytes.len
+    if precision == 0u64 {
+        fail Error.EmptyInput
     }
+    if precision > GEOHASH_MAX_PRECISION {
+        fail Error.InvalidLength { len: precision, min: GEOHASH_MIN_PRECISION, max: GEOHASH_MAX_PRECISION }
+    }
+    let full: u64 = parse_base32_full(bytes)?
+    let lat_mask: u64 = GEOHASH_LAT_MASK[precision]
+    let lon_mask: u64 = GEOHASH_LON_MASK[precision]
+    let lat_step: u64 = GEOHASH_LAT_STEP[precision]
+    let lon_step: u64 = GEOHASH_LON_STEP[precision]
+
+    let lat0: u64 = full & lat_mask
+    let lon0: u64 = full & lon_mask
+
+    let lat_s: u64 = if lat0 == 0u64 { 0u64 } else { (lat0 - lat_step) & lat_mask }
+    let lat_n: u64 = if lat0 == lat_mask { lat_mask } else { ((lat0 | MORTON_ODD_MASK) + lat_step) & lat_mask }
+    let lon_w: u64 = (lon0 - lon_step) & lon_mask
+    let lon_e: u64 = ((lon0 | MORTON_EVEN_MASK) + lon_step) & lon_mask
+
+    let last_shift: u64 = 64u64 - precision * 5u64
+    let not_last_mask: u64 = ~(31u64 << last_shift)
+
+    let buf: [u8; 12] = [0u8; 12]
+    for i in 0u64..precision {
+        buf[i] = bytes[i]
+    }
+
+    let sw: str = format_neighbor_delta(lat_s | lon_w, full, bytes, precision, last_shift, not_last_mask, mut buf)
+    let s: str = format_neighbor_delta(lat_s | lon0, full, bytes, precision, last_shift, not_last_mask, mut buf)
+    let se: str = format_neighbor_delta(lat_s | lon_e, full, bytes, precision, last_shift, not_last_mask, mut buf)
+    let w: str = format_neighbor_delta(lat0 | lon_w, full, bytes, precision, last_shift, not_last_mask, mut buf)
+    let e: str = format_neighbor_delta(lat0 | lon_e, full, bytes, precision, last_shift, not_last_mask, mut buf)
+    let nw: str = format_neighbor_delta(lat_n | lon_w, full, bytes, precision, last_shift, not_last_mask, mut buf)
+    let n: str = format_neighbor_delta(lat_n | lon0, full, bytes, precision, last_shift, not_last_mask, mut buf)
+    let ne: str = format_neighbor_delta(lat_n | lon_e, full, bytes, precision, last_shift, not_last_mask, mut buf)
+
+    Neighbors { sw, s, se, w, e, nw, n, ne }
 }
 
 /// Compute the inclusive integer grid bounds `(lat_lo, lat_hi, lon_lo, lon_hi)` covering `rect` at `precision`.

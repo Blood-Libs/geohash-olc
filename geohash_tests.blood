@@ -306,8 +306,10 @@ priv fn zero_alloc_geohash_hot_path() -> bool fails { Error } {
     let nb: u64 = neighbor_u64(parsed, plen, .NE)?
     let s: str = encode(c, 9u64)?
     let (sc, _, _) = decode(s)?
+    let e_nb: str = neighbor(s, .E)?
+    let all_nbs: Neighbors = neighbors(s)?
     let d: f64 = haversine_meters(dec_c, sc)
-    n == 12u64 && plen == 12u64 && nb != parsed && lat_err > 0.0 && lon_err > 0.0 && d < 20.0
+    n == 12u64 && plen == 12u64 && nb != parsed && e_nb == all_nbs.e && all_nbs.n.len() == 9u64 && lat_err > 0.0 && lon_err > 0.0 && d < 20.0
 }
 
 test "geohash: encode_u64/decode_u64/encode_into_buf/neighbor_u64/haversine execute with zero heap allocations" {

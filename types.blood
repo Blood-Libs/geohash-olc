@@ -49,9 +49,7 @@ pub fn Coord.lat(c: Coord) -> f64 {
 /// Return `true` when `c` has finite coordinates within `lon in [-180, 180]` and `lat in [-90, 90]`.
 @inline
 pub fn Coord.is_valid(c: Coord) -> bool {
-    c.x.is_finite()
-        && c.y.is_finite()
-        && c.x >= -180.0
+    c.x >= -180.0
         && c.x <= 180.0
         && c.y >= -90.0
         && c.y <= 90.0
@@ -248,21 +246,21 @@ pub fn haversine_meters(a: Coord, b: Coord) -> f64 {
 }
 
 /// Build an owned `str` from the first `len` ASCII bytes of `buf`.
-/// Stays inline with zero heap allocations whenever `len <= 23`.
-@inline
+/// Uses `std.bytes.to_str_ascii` single-shot SWAR ASCII check + inline SSO copy
+/// (zero heap allocations whenever `len <= 23`).
+@inline(always)
 priv fn ascii_buf_to_str(buf: [u8], len: u64) -> str requires len <= buf.len {
-    let out: str = if len <= 23u64 { "" } else { std.text.with_capacity(len) }
-    for i in 0u64..len {
-        let ch: u8 = buf[i]
-        if ch < 128u8 {
-            out.push_byte(ch)
-        }
+    std.bytes.to_str_ascii(buf[0u64..len]) catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        },
     }
-    out
 }
 
 /// Uppercase an ASCII lowercase letter (`'a'..'z'` -> `'A'..'Z'`), leaving other bytes unchanged.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn ascii_upper(b: u8) -> u8 {
     if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
 }
