@@ -1,0 +1,25 @@
+# geohash-olc (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Geohash, Google Open Location Code (Plus Codes), Bing Quadkey, and Slippy Map Web Mercator spatial grid codecs
+
+- Version: v0.2.0
+- Package name: geohash_olc
+- Install: `blood pkg add github:Blood-Libs/geohash-olc@v0.2.0 --name geohash_olc`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Geospatial & Geometry
+- Repository: https://github.com/Blood-Libs/geohash-olc
+- Docs: https://blood-libs.github.io/geohash-olc/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.187 ms vs Rust 0.856 ms (4.58x Rust/Blood)
+- WASM32: Blood 0.238 ms vs Rust 1.403 ms
+- Native ELF: Blood 172.1 KiB vs Rust 332.5 KiB (-48%)
+- Peak RSS: Blood 1940 KiB vs Rust 2672 KiB (-27%)
+
+## Modules (4 source files, 3900 LOC, 55 pub fn)
+- `geohash.blood` (783 LOC, 25 pub fn, 4 pub types)
+- `olc.blood` (910 LOC, 15 pub fn, 9 pub types)
+- `tile.blood` (327 LOC, 14 pub fn, 3 pub types)
+- `types.blood` (266 LOC, 1 pub fn, 6 pub types)
